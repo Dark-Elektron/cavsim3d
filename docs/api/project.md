@@ -60,3 +60,16 @@ The `EMProject` class is the central entry point for managing simulations, geome
         - eigenmode_path
       show_root_heading: false
       show_category_heading: false
+
+## Output
+
+What the code prints, and how to change it, is described in
+[What the code prints](../how-to/output.md).
+
+::: cavsim3d.utils.printing.set_output
+
+::: cavsim3d.utils.printing.set_verbose
+
+::: cavsim3d.utils.printing.verbose
+
+::: cavsim3d.utils.printing.CavsimWarning

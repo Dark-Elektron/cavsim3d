@@ -1,14 +1,14 @@
-"""Model order reduction with the beam (docs/theory/beam_reduction.md §11).
+"""Model order reduction with the beam (docs/theory/beam_reduction.md §12).
 
 The beam column of a full-order sweep is reduced with the port columns into
-one basis (§10.3).  Its load and outputs change shape with frequency through
+one basis (§12.3).  Its load and outputs change shape with frequency through
 the beam's phase exp(-j k_b s); every part is either separable (a finite sum of
-known phases, §10.4) or a *phase integral*, which the full-order sweep
+known phases, §12.4) or a *phase integral*, which the full-order sweep
 evaluated at Chebyshev points of the band (``BeamSystem.affine_data``).  The
 reduced beam column (:class:`ReducedBeam`) therefore needs no mesh: it is
 saved with the reduced model and evaluated at any frequency of its band.
 
-The PEC walls carry the beam's data as a lift g(w) (§10.2): the basis is built
+The PEC walls carry the beam's data as a lift g(w) (§12.2): the basis is built
 from the free part of the beam snapshots only, and the lift enters the reduced
 load as -V^T A_fd(w) g(w).
 """
@@ -33,7 +33,7 @@ REDUCED_BEAM_VERSION = 1
 
 
 # =============================================================================
-# Snapshots (§10.3)
+# Snapshots (§12.3)
 # =============================================================================
 
 def _largest_singular_value(cols, mask=None) -> float:
@@ -48,7 +48,7 @@ def _largest_singular_value(cols, mask=None) -> float:
 
 def pod_snapshots(port_snapshots: np.ndarray, beam_snapshots: np.ndarray,
                   free: np.ndarray) -> np.ndarray:
-    """One real snapshot matrix for the ports and the beam (§10.3).
+    """One real snapshot matrix for the ports and the beam (§12.3).
 
     The beam snapshots are the scattered field e_s; only their free part
     enters (the wall values are the lift, added back after a reduced solve).
@@ -81,14 +81,17 @@ def pod_snapshots(port_snapshots: np.ndarray, beam_snapshots: np.ndarray,
     return out
 
 
-def missing_beam_reason(snapshots, data) -> str:
-    """Why a full-order beam column cannot be reduced (for a warning)."""
+def warn_missing_beam(context, snapshots, data, fds: str = 'proj.fds') -> None:
+    """Warn that a full-order beam column cannot be reduced, and why; *fds* is how the
+    solver is typed."""
+    from cavsim3d.utils.printing import warning
     if snapshots is None:
-        return ("the full-order sweep kept no field snapshots of the beam, so the reduced "
-                "model carries no beam. Solve with store_snapshots=True, and reduce again.")
-    return ("the full-order beam data hold no interpolation data (solved by an older "
-            "version), so the reduced model carries no beam. Solve again (rerun=True), "
-            "and reduce again.")
+        note, extra = "The full-order sweep kept no field snapshots of the beam.", ""
+    else:
+        note, extra = "An older version solved it, without the data the reduction needs.", \
+            ", rerun=True"
+    warning("The reduced model carries no beam", context=context, note=note,
+            hint=f"Run `{fds}.solve(..., store_snapshots=True{extra})`, then reduce again.")
 
 
 def staged_beam_inputs(fom_dir, tag: str) -> Optional[Dict]:
@@ -97,7 +100,6 @@ def staged_beam_inputs(fom_dir, tag: str) -> Optional[Dict]:
     ``tag``): field snapshots, beam data and the metadata of its S~_CSC.  None
     without a beam, or (reported) without the field snapshots of the beam."""
     import h5py
-    import cavsim3d.utils.printing as pr
     from cavsim3d.core.persistence import H5Serializer
     fom_dir = Path(fom_dir)
     tilde = bm.load_tilde(bm.find_csc_file(fom_dir, tag))
@@ -111,7 +113,7 @@ def staged_beam_inputs(fom_dir, tag: str) -> Optional[Dict]:
                 snaps = H5Serializer.load_dataset(fh["field_snapshots"])
     data = bm.load_beam_data(fom_dir / "matrices" / f"beam_{tag}.h5")
     if snaps is None or data is None or data.get('affine') is None:
-        pr.warning(f"  Beam ({tag}): " + missing_beam_reason(snaps, data))
+        warn_missing_beam(tag, snaps, data)
         return None
     if data.get('fingerprint') and data['fingerprint'] != tilde.get('fingerprint'):
         return None
@@ -176,7 +178,7 @@ class ReducedBeam:
                 "Solve the full-order model over a band that covers it, and reduce again.")
 
     def loads(self, omega: float) -> np.ndarray:
-        """Reduced load of every beam at ``omega``, (r, S) (§10.5)."""
+        """Reduced load of every beam at ``omega``, (r, S) (§12.5)."""
         lag = bm.lagrange_values(omega, self.nodes)
         out = np.zeros((self.r, self.n_sources), dtype=complex)
         for j, src in enumerate(self.sources):
@@ -255,7 +257,7 @@ class ReducedBeam:
         for i, path in enumerate(self.paths):
             if not len(path['s']):
                 continue
-            cw = path['w'][None, :] * np.exp(1j * np.outer(w, path['k_over_w'] * path['s']))
+            cw = bm.voltage_weights(path['w'], path['s'], path['k_over_w'], w)   # (n_f, Gauss points)
             cvec = cw @ path['C']                                # (n_f, r)
             hZ[:, i, :] = 1j * np.einsum('fr,frn->fn', cvec, Y, optimize=True)
             zoc[:, i, :] = np.einsum('fr,frs->fs', cvec, y_b, optimize=True)
@@ -357,7 +359,7 @@ def reduce_beam(V: np.ndarray, K, M, data: Dict, port_modes, C=None, D=None,
                 meta: Optional[Dict] = None) -> ReducedBeam:
     """Project the full-order beam data of one section (``data``: as
     :func:`cavsim3d.solvers.beam.load_beam_data` returns it, with its
-    ``affine`` part) onto the reduced basis ``V`` = W Q_L^-1 (§10.4).
+    ``affine`` part) onto the reduced basis ``V`` = W Q_L^-1 (§12.4).
 
     ``K``, ``M`` (``C``, ``D``) are the section's full matrices, wall rows
     and columns included: the lift's load is -V^T A(w) g(w), and V vanishes
@@ -406,7 +408,7 @@ def reduce_beam(V: np.ndarray, K, M, data: Dict, port_modes, C=None, D=None,
 
 
 # =============================================================================
-# Generalised matrices of a reduced section, and joins (§10.7)
+# Generalised matrices of a reduced section, and joins (§12.7)
 # =============================================================================
 
 def section_tilde(rb: ReducedBeam, frequencies, A, B, C=None, D=None,
@@ -462,7 +464,7 @@ def _section_tilde(rb, freqs, A, B, C, D, zref, zwave) -> Dict:
 
 def join_sections(concat, tildes: Sequence[Dict], setup: "bm.BeamSetup",
                   shifts: Optional[Sequence[float]] = None) -> Dict:
-    """S~_CSC (and Z~) of sections joined at their cuts (docs/theory/beam.md §9.10).
+    """S~_CSC (and Z~) of sections joined at their cuts (docs/theory/generalised_matrices.md §10.6).
 
     ``concat``: a coupled system whose structure ``i`` is section ``i``, with
     its connections defined; ``tildes[i]``: that section's S~_CSC (with its
@@ -510,7 +512,7 @@ def join_sections(concat, tildes: Sequence[Dict], setup: "bm.BeamSetup",
 
 class ReducedBeamJoin:
     """The beam of a coupled system of reduced sections: their S~_CSC joined at
-    any frequency (§10.7).  ``sections[i]``: the reduced model of structure
+    any frequency (§12.7).  ``sections[i]``: the reduced model of structure
     ``i`` -- a dict with ``beam`` (:class:`ReducedBeam`), ``A``, ``B``, ``C``,
     ``D``, ``zref``, ``zwave`` and ``key`` (sections with the same key share
     one evaluation); ``shifts[i]``: its position along the beam axis (None:

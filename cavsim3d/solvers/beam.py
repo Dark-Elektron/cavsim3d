@@ -14,11 +14,13 @@ with the system matrix A(w) of the port excitations, so one factorisation or
 preconditioner per sample serves the ports and the beams.  The beam current is
 i = 1 A: every output is per ampere.
 
-The beam voltage v = int E_a exp(+j k_b s) ds is read along a *path* (a line
+The beam voltage v = -int E_a exp(+j k_b s) ds is read along a *path* (a line
 parallel to the main axis, s its coordinate along the axis) at Gauss points on
 the pieces of the line inside each element, so the line need not be made of
-mesh edges.  Sources (beams) and paths are separate: every beam is a path, and
-extra paths (no current) read voltages away from the beam.
+mesh edges.  With the minus sign the beam is a port oriented like the port
+modes: 1/2 Re(v i*) is the power the beam gives the structure, and v / i is the
+longitudinal impedance.  Sources (beams) and paths are separate: every beam is a
+path, and extra paths (no current) read voltages away from the beam.
 """
 
 from __future__ import annotations
@@ -45,6 +47,11 @@ _COORDS = (x, y, z)
 
 #: version of the stored beam data; a change makes old beam results stale
 BEAM_DATA_VERSION = 1
+
+#: sign of the beam voltage, v = -int E_a exp(+j k_b s) ds (docs/theory/beam.md
+#: §9.3).  Generalised matrices saved without it (v = +int ..., older versions)
+#: are converted when read (:func:`load_tilde`).
+BEAM_VOLTAGE_SIGN = -1
 
 #: curve order of a mesh generated while a beam is defined: the beam impedance
 #: is sensitive to how closely the mesh follows curved walls
@@ -189,6 +196,16 @@ class BeamSetup:
             pos = ", ".join(f"{n}={l.point[i]:g}" for n, i in zip(t, [i for i in range(3) if i != a]))
             parts.append(f"{lab} {l.name!r} ({'beam' if l.current else 'path'}, {pos})")
         return f"BeamSetup(axis={self.axis}: " + "; ".join(parts) + ")"
+
+    def describe(self) -> str:
+        """The beams and paths in a line: ``along Z at x = 0, y = 0 mm``."""
+        a = axis_index(self.axis)
+        places = []
+        for line in self.paths:
+            at = ", ".join(f"{name} = {1e3 * line.point[i]:g}" for name, i in
+                           zip(transverse_names(self.axis), [i for i in range(3) if i != a]))
+            places.append(f"{at} mm" + ("" if line.current else " (voltage path)"))
+        return f"along {self.axis} at " + " · ".join(places)
 
 
 # =============================================================================
@@ -385,8 +402,16 @@ class PathData:
     intervals: List[Tuple[float, float]] = field(default_factory=list)
 
     def functional(self, omega: float) -> np.ndarray:
-        """c(w)/i per DOF: v = c^T x with c = sum_k w_k exp(j k_b s_k) p_k."""
-        return self.P @ (self.w * np.exp(1j * omega * self.k_over_omega * self.s))
+        """c(w)/i per DOF: v = c^T x with c = -sum_k w_k exp(j k_b s_k) p_k."""
+        return self.P @ voltage_weights(self.w, self.s, self.k_over_omega, omega)
+
+
+def voltage_weights(w, s, k_over_omega: float, omega) -> np.ndarray:
+    """Weights of the beam voltage at the Gauss points ``s`` (weights ``w``):
+    -w exp(j omega s / v_b), so that v = sum_k (weight_k E_a(s_k)) is
+    -int E_a exp(+j k_b s) ds.  An array of ``omega`` gives one row per omega."""
+    return BEAM_VOLTAGE_SIGN * np.asarray(w) * np.exp(
+        1j * np.multiply.outer(omega, k_over_omega * np.asarray(s)))
 
 
 @dataclass
@@ -598,7 +623,7 @@ class BeamSystem:
         ``k``: the wavenumber of the beam's phase exp(-j k s) (default
         omega / v_b); ``omega`` then sets only the factors omega, omega^2 of
         the loads.  ``crossed=False`` leaves out the load of the faces the
-        beam crosses (the separable part, docs/theory/beam_reduction.md §10.4).
+        beam crosses (the separable part, docs/theory/beam_reduction.md §12.4).
         """
         line = self.setup.sources[j]
         if k is None:
@@ -701,7 +726,7 @@ class BeamSystem:
     # -- frequency-separable form (reduced models) ----------------------------
     def affine_data(self, frequencies) -> Dict:
         """The beam data a reduced model needs, in a form evaluated without the
-        mesh at any frequency of the band (docs/theory/beam_reduction.md §10.4).
+        mesh at any frequency of the band (docs/theory/beam_reduction.md §12.4).
 
         The wall lift g(w), the loads of the contrast regions and of the faces
         the beam does not cross, and their share of k_Z and z_oc carry the
@@ -805,7 +830,7 @@ def _potential_reg(mesh, region: str, walls: str, point, a: int, order: int):
 # Interpolation of the beam's phase in frequency (docs/theory/beam_reduction.md)
 # =============================================================================
 
-#: bound on the relative error of the phase interpolation (§10.4)
+#: bound on the relative error of the phase interpolation (beam_reduction.md §12.4)
 PHASE_INTERP_TOL = 1e-13
 
 #: the interpolation band reaches this fraction of the solved band's width
@@ -825,7 +850,7 @@ def phase_band(frequencies) -> Tuple[float, float]:
 
 def chebyshev_count(c: float, tol: float = PHASE_INTERP_TOL) -> int:
     """Fewest Chebyshev points m (> c) that interpolate exp(-j c x) on [-1, 1]
-    to ``tol``: the bound 4 sum_{n >= m} |J_n(c)| (§10.4)."""
+    to ``tol``: the bound 4 sum_{n >= m} |J_n(c)| (beam_reduction.md §12.4)."""
     from scipy.special import jv
     m = max(3, int(np.ceil(c)) + 1)
     while 4.0 * np.sum(np.abs(jv(np.arange(m, m + 60), c))) > tol:
@@ -896,15 +921,16 @@ def _sparse_columns(cols, rel_tol: float = 1e-15) -> sp.csc_matrix:
 
 
 # =============================================================================
-# Generalised matrices (docs/theory/beam.md §9.7-9.9) and their conversions
-# (docs/theory/beam_conversions.md)
+# Generalised matrices (docs/theory/generalised_matrices.md) and their conversions
+# (docs/theory/beam_conversions.md, §11.x below)
 # =============================================================================
 #
 # The solve assembles Z~, whose inputs are the currents the field equations
 # prescribe; every other matrix is a conversion of it.  Z~ and S~_CSC have a
 # row per voltage path (the beams first, then the paths without current) and
 # a column per beam; S~ and Y~ are square, over the port modes and the beams.
-# In S~ and Y~ the beam is a port with the voltage u = -v (J = diag(1, -1)).
+# The beam is a port with the voltage v and the current i, oriented like the
+# port modes (v = -int E_a exp(+j k_b s) ds).
 
 #: reference impedance R_b [Ohm] of a beam's waves in S~: eta_b = 1/(v_b eps_b),
 #: the E/H ratio of the beam's own field -- eta_0 for beta = 1 in vacuum
@@ -912,7 +938,7 @@ BEAM_ZREF = float(mu0 * c0)
 
 
 def z_tilde(Z: np.ndarray, kZ: np.ndarray, hZ: np.ndarray, zoc: np.ndarray) -> np.ndarray:
-    """Z~ = [[Z, k_Z], [h_Z, z_oc]] per frequency (§9.7): port and beam
+    """Z~ = [[Z, k_Z], [h_Z, z_oc]] per frequency (generalised_matrices.md §10.2): port and beam
     voltages per port and beam current, every port mode open."""
     n_f, P = Z.shape[0], Z.shape[1]
     L, S = zoc.shape[1], zoc.shape[2]
@@ -931,7 +957,7 @@ def n_port_modes(labels: Sequence[str]) -> int:
 
 
 def s_csc_from_z_tilde(Zt: np.ndarray, Zref: np.ndarray) -> np.ndarray:
-    """S~_CSC = [[S, k], [h, z_b]] from Z~ (§10.5): the port modes get waves,
+    """S~_CSC = [[S, k], [h, z_b]] from Z~ (§11.5): the port modes get waves,
     the beam keeps its current and voltage.
 
     ``Zref`` (n_f, P, P) is the diagonal reference impedance of the P port modes:
@@ -957,7 +983,7 @@ def s_csc_from_z_tilde(Zt: np.ndarray, Zref: np.ndarray) -> np.ndarray:
 
 
 def z_tilde_from_s_csc(Sc: np.ndarray, Zref: np.ndarray) -> np.ndarray:
-    """Z~ from S~_CSC (§10.5, inverse of :func:`s_csc_from_z_tilde`): with
+    """Z~ from S~_CSC (§11.5, inverse of :func:`s_csc_from_z_tilde`): with
     A = Z + Zref, Z from S as for the ports, k_Z = A Zref^-1/2 k,
     h_Z = h Zref^-1/2 A / 2, z_oc = z_b + h Zref^-1/2 A Zref^-1/2 k / 2."""
     Sc = np.asarray(Sc, dtype=complex)
@@ -982,32 +1008,27 @@ def z_tilde_from_s_csc(Sc: np.ndarray, Zref: np.ndarray) -> np.ndarray:
     return out
 
 
-def _signs(n_ports: int, n_beams: int) -> np.ndarray:
-    """Diagonal of J: +1 for the port modes, -1 for the beams (u = -v)."""
-    return np.concatenate([np.ones(n_ports), -np.ones(n_beams)])
+def y_tilde_from_z_tilde(Zt: np.ndarray, n_ports: Optional[int] = None) -> np.ndarray:
+    """Y~ = Z~^-1 (§11.2): port and beam currents per port and beam voltage,
+    every port mode short-circuited.
 
-
-def y_tilde_from_z_tilde(Zt: np.ndarray, n_ports: int) -> np.ndarray:
-    """Y~ = (J Z~)^-1 (§10.2): port and beam currents per port voltage and
-    beam port voltage u = -v, every port mode short-circuited.
-
-    Square, over the ``n_ports`` port modes and the beams (rows of paths
-    without current are left out).  NaN at a frequency where Z~ is singular:
-    a beam without impedance short-circuits its port.
+    Square, over the port modes and the beams (rows of paths without current
+    are left out).  NaN at a frequency where Z~ is singular: a beam without
+    impedance short-circuits its port.  ``n_ports`` is not needed: the beam is
+    a port oriented like the port modes.
     """
     Zt = np.asarray(Zt, dtype=complex)
     n = Zt.shape[2]
-    JZ = _signs(n_ports, n - n_ports)[None, :, None] * Zt[:, :n, :]
     with small_dense_blas():
-        return _stacked_inv(JZ, singular=np.nan)
+        return _stacked_inv(Zt[:, :n, :], singular=np.nan)
 
 
-def z_tilde_from_y_tilde(Yt: np.ndarray, n_ports: int) -> np.ndarray:
-    """Z~ = J Y~^-1 (§10.2), over the port modes and the beams."""
+def z_tilde_from_y_tilde(Yt: np.ndarray, n_ports: Optional[int] = None) -> np.ndarray:
+    """Z~ = Y~^-1 (§11.2), over the port modes and the beams (``n_ports`` as
+    for :func:`y_tilde_from_z_tilde`)."""
     Yt = np.asarray(Yt, dtype=complex)
     with small_dense_blas():
-        inv = _stacked_inv(Yt, singular=np.nan)
-    return _signs(n_ports, Yt.shape[1] - n_ports)[None, :, None] * inv
+        return _stacked_inv(Yt, singular=np.nan)
 
 
 def _wave_references(Zref: np.ndarray, n_beams: int, zref_beam: float) -> np.ndarray:
@@ -1018,7 +1039,7 @@ def _wave_references(Zref: np.ndarray, n_beams: int, zref_beam: float) -> np.nda
 
 def s_tilde_from_z_tilde(Zt: np.ndarray, Zref: np.ndarray,
                          zref_beam: float = BEAM_ZREF) -> np.ndarray:
-    """S~ = 1 - 2 R~^1/2 (J Z~ + R~)^-1 R~^1/2 (§10.3), with
+    """S~ = 1 - 2 R~^1/2 (Z~ + R~)^-1 R~^1/2 (§11.3), with
     R~ = diag(Zref, R_b): every port, the beams included, with waves.
 
     Dimensionless and square, over the port modes and the beams.  ``Zref``
@@ -1029,14 +1050,14 @@ def s_tilde_from_z_tilde(Zt: np.ndarray, Zref: np.ndarray,
     r = _wave_references(Zref, n - P, zref_beam)
     sq = np.sqrt(r)
     E = np.eye(n)[None]
-    A = _signs(P, n - P)[None, :, None] * Zt[:, :n, :] + r[:, :, None] * E
+    A = Zt[:, :n, :] + r[:, :, None] * E
     with small_dense_blas():
         return E - 2 * sq[:, :, None] * _stacked_inv(A) * sq[:, None, :]
 
 
 def z_tilde_from_s_tilde(St: np.ndarray, Zref: np.ndarray,
                          zref_beam: float = BEAM_ZREF) -> np.ndarray:
-    """Z~ = J R~^1/2 (1 + S~)(1 - S~)^-1 R~^1/2 (§10.3, inverse of
+    """Z~ = R~^1/2 (1 + S~)(1 - S~)^-1 R~^1/2 (§11.3, inverse of
     :func:`s_tilde_from_z_tilde`), over the port modes and the beams."""
     St = np.asarray(St, dtype=complex)
     P, n = Zref.shape[1], St.shape[2]
@@ -1044,16 +1065,16 @@ def z_tilde_from_s_tilde(St: np.ndarray, Zref: np.ndarray,
     E = np.eye(n)[None]
     with small_dense_blas():
         z = (E + St) @ _stacked_inv(E - St)
-    return _signs(P, n - P)[None, :, None] * (sq[:, :, None] * z * sq[:, None, :])
+    return sq[:, :, None] * z * sq[:, None, :]
 
 
 def s_tilde_from_s_csc(Sc: np.ndarray, n_ports: int,
                        zref_beam: float = BEAM_ZREF) -> np.ndarray:
-    """S~ from S~_CSC (§10.6): the port waves stay, the beam's current and
+    """S~ from S~_CSC (§11.6): the port waves stay, the beam's current and
     voltage become waves, so no reference impedance of a port mode enters.
 
-    With Q = (R_b 1 - z_b)^-1:
-    S~ = [[S + k Q h, 2 R_b^1/2 k Q], [-R_b^1/2 Q h, -Q (R_b 1 + z_b)]].
+    With Q = (R_b 1 + z_b)^-1:
+    S~ = [[S - k Q h, 2 R_b^1/2 k Q], [R_b^1/2 Q h, Q (z_b - R_b 1)]].
     Square, over the ``n_ports`` port modes and the beams.
     """
     Sc = np.asarray(Sc, dtype=complex)
@@ -1063,19 +1084,19 @@ def s_tilde_from_s_csc(Sc: np.ndarray, n_ports: int,
     E = np.eye(n - P)[None]
     out = np.zeros((Sc.shape[0], n, n), dtype=complex)
     with small_dense_blas():
-        Q = _stacked_inv(rb * E - zb)
-        out[:, :P, :P] = S + k @ Q @ h
+        Q = _stacked_inv(rb * E + zb)
+        out[:, :P, :P] = S - k @ Q @ h
         out[:, :P, P:] = 2 * np.sqrt(rb) * (k @ Q)
-        out[:, P:, :P] = -np.sqrt(rb) * (Q @ h)
-        out[:, P:, P:] = -Q @ (rb * E + zb)
+        out[:, P:, :P] = np.sqrt(rb) * (Q @ h)
+        out[:, P:, P:] = Q @ (zb - rb * E)
     return out
 
 
 def s_csc_from_s_tilde(St: np.ndarray, n_ports: int,
                        zref_beam: float = BEAM_ZREF) -> np.ndarray:
-    """S~_CSC from S~ (§10.6, inverse of :func:`s_tilde_from_s_csc`): with
+    """S~_CSC from S~ (§11.6, inverse of :func:`s_tilde_from_s_csc`): with
     W = (1 - S~_bb)^-1, S = S~_pp + S~_pb W S~_bp, k = R_b^1/2 S~_pb W,
-    h = -2 R_b^1/2 W S~_bp, z_b = -R_b W (1 + S~_bb)."""
+    h = 2 R_b^1/2 W S~_bp, z_b = R_b W (1 + S~_bb)."""
     St = np.asarray(St, dtype=complex)
     P, n = n_ports, St.shape[2]
     Spp, Spb, Sbp, Sbb = St[:, :P, :P], St[:, :P, P:], St[:, P:, :P], St[:, P:, P:]
@@ -1086,8 +1107,8 @@ def s_csc_from_s_tilde(St: np.ndarray, n_ports: int,
         W = _stacked_inv(E - Sbb)
         out[:, :P, :P] = Spp + Spb @ W @ Sbp
         out[:, :P, P:] = np.sqrt(rb) * (Spb @ W)
-        out[:, P:, :P] = -2 * np.sqrt(rb) * (W @ Sbp)
-        out[:, P:, P:] = -rb * (W @ (E + Sbb))
+        out[:, P:, :P] = 2 * np.sqrt(rb) * (W @ Sbp)
+        out[:, P:, P:] = rb * (W @ (E + Sbb))
     return out
 
 
@@ -1196,6 +1217,7 @@ def save_tilde(path, tilde: Dict, which: str) -> None:
         f.attrs["fingerprint"] = str(tilde.get('fingerprint', ''))
         f.attrs["summary"] = json.dumps(tilde.get('summary') or {}, default=float)
         f.attrs["version"] = BEAM_DATA_VERSION
+        f.attrs["beam_voltage_sign"] = BEAM_VOLTAGE_SIGN
         # what joining this part to others needs: the (port, mode) of every
         # port row, their reference impedances, the port positions and the
         # identity of each mode
@@ -1210,16 +1232,27 @@ def save_tilde(path, tilde: Dict, which: str) -> None:
 
 
 def load_tilde(path) -> Optional[Dict]:
-    """Read a generalised matrix written by :func:`save_tilde` (None if absent)."""
+    """Read a generalised matrix written by :func:`save_tilde` (None if absent).
+
+    A matrix saved with the beam voltage v = +int E_a exp(+j k_b s) ds (older
+    versions, no ``beam_voltage_sign``) is converted: its voltage rows change
+    sign, so h_Z, z_oc (Z~) and h, z_b (S~_CSC) follow :data:`BEAM_VOLTAGE_SIGN`.
+    """
     import h5py
     from cavsim3d.core.persistence import H5Serializer
     if path is None or not path.exists():
         return None
     with h5py.File(path, "r") as f:
+        data = H5Serializer.load_dataset(f["data"])
+        rows = json.loads(f.attrs["rows"])
+        if int(f.attrs.get("beam_voltage_sign", 1)) != BEAM_VOLTAGE_SIGN:
+            paths = [i for i, lab in enumerate(rows) if str(lab).startswith('b(')]
+            data = np.array(data, dtype=complex)
+            data[:, paths, :] *= -1
         out = {
-            'data': H5Serializer.load_dataset(f["data"]),
+            'data': data,
             'frequencies': f["frequencies"][()],
-            'rows': json.loads(f.attrs["rows"]),
+            'rows': rows,
             'cols': json.loads(f.attrs["cols"]),
             'names': json.loads(f.attrs.get("names", "{}")),
             'setup': json.loads(f.attrs.get("setup", "{}")),
@@ -1412,8 +1445,10 @@ class BeamResultMixin:
     def _beam_data(self) -> Dict:
         b = getattr(self, '_beam', None)
         if not b:
-            raise RuntimeError("No beam results here: define a beam with "
-                               "proj.add_beam(...) and solve.")
+            from cavsim3d.utils.printing import error_text
+            raise RuntimeError(error_text(
+                "There are no beam results here", hint="Put a beam into the model with "
+                "`proj.add_beam(...)` and solve again."))
         return b
 
     def _tilde(self, which: str) -> np.ndarray:
@@ -1421,7 +1456,8 @@ class BeamResultMixin:
         that holds S~_CSC only (a joined model read back) is converted."""
         b = self._beam_data()
         m = b.get(_TILDE_KEYS[which])
-        if m is None and which == 'Z' and b.get('S_csc') is not None                 and b.get('zref') is not None:
+        if m is None and which == 'Z' and b.get('S_csc') is not None \
+                and b.get('zref') is not None:
             zref = np.asarray(b['zref'], dtype=complex)
             m = z_tilde_from_s_csc(b['S_csc'], zref[:, :, None] * np.eye(zref.shape[1])[None])
         if m is None:
@@ -1435,8 +1471,8 @@ class BeamResultMixin:
 
     @property
     def z_tilde(self) -> np.ndarray:
-        """Z~ = [[Z, k_Z], [h_Z, z_oc]] [Ohm]: port and beam voltages per port
-        and beam current, every port mode open (docs/theory/beam.md §9.7).
+        """Z~ = [[Z, k_Z], [h_Z, z_oc]], in Ohm: port and beam voltages per
+        port and beam current, every port mode open (docs/theory/generalised_matrices.md §10.2).
         Shape (n_freqs, port modes + paths, port modes + beams)."""
         return self._tilde('Z')
 
@@ -1444,23 +1480,23 @@ class BeamResultMixin:
     def s_csc(self) -> np.ndarray:
         """S~_CSC = [[S, k], [h, z_b]] of the CSC-BEAM method: waves and beam
         voltages out per wave and beam current in, every port mode matched
-        (docs/theory/beam.md §9.8).  Mixed units: S is dimensionless, k and h
+        (docs/theory/generalised_matrices.md §10.4).  Mixed units: S is dimensionless, k and h
         are in sqrt(Ohm), z_b in Ohm.  Shape as :attr:`z_tilde`."""
         return self._tilde('CSC')
 
     @property
     def s_tilde(self) -> np.ndarray:
         """S~: outgoing waves per incoming wave, the beam included as a port
-        with the voltage u = -v and the reference impedance :attr:`beam_zref`
-        (docs/theory/beam.md §9.8).  Dimensionless, shape
-        (n_freqs, port modes + beams, port modes + beams)."""
+        with its voltage v, current i and the reference impedance
+        :attr:`beam_zref` (docs/theory/generalised_matrices.md §10.4).
+        Dimensionless, shape (n_freqs, port modes + beams, port modes + beams)."""
         return s_tilde_from_s_csc(self.s_csc, self._n_ports(), self.beam_zref)
 
     @property
     def y_tilde(self) -> np.ndarray:
-        """Y~ = (J Z~)^-1 [S]: port and beam currents per port voltage and beam
-        port voltage u = -v, every port mode short-circuited
-        (docs/theory/beam.md §9.9).  Shape as :attr:`s_tilde`."""
+        """Y~ = Z~^-1 [S]: port and beam currents per port and beam voltage,
+        every port mode short-circuited (docs/theory/generalised_matrices.md
+        §10.3).  Shape as :attr:`s_tilde`."""
         return y_tilde_from_z_tilde(self.z_tilde, self._n_ports())
 
     @property
@@ -1517,7 +1553,8 @@ class BeamResultMixin:
         raise KeyError(f"no {kind} {name!r}; known: {', '.join(known)}")
 
     def beam_impedance(self, beam=None, path=None, ports: str = 'matched') -> np.ndarray:
-        """Longitudinal impedance Z_par = -v/i [Ohm] per frequency.
+        """Longitudinal impedance Z_par = v/i [Ohm] per frequency, with the
+        beam voltage v = -int E_a exp(+j k_b s) ds.
 
         ``beam``: name or label of the beam (default: the first); ``path``:
         the voltage path (default: the beam's own line); ``ports``:
@@ -1530,7 +1567,7 @@ class BeamResultMixin:
         row = col if path is None else self._beam_label(path, sources=False)
         b = self._beam_data()
         m = self._tilde('CSC' if ports == 'matched' else 'Z')
-        return -m[:, b['rows'].index(row), b['cols'].index(col)]
+        return m[:, b['rows'].index(row), b['cols'].index(col)].copy()
 
     def transverse_impedance(self, plane: str = 'x', name: str = 'dipole',
                              ports: str = 'matched') -> np.ndarray:
@@ -1569,7 +1606,7 @@ class BeamResultMixin:
         m = self._tilde('CSC' if ports == 'matched' else 'Z')
 
         def z(witness, source):
-            return -m[:, b['rows'].index(lab[witness]), b['cols'].index(lab[source])]
+            return m[:, b['rows'].index(lab[witness]), b['cols'].index(lab[source])]
 
         z1 = (z(plus.name, plus.name) - z(plus.name, minus.name)
               - z(minus.name, plus.name) + z(minus.name, minus.name)) / span ** 2
@@ -1585,7 +1622,7 @@ class BeamResultMixin:
         :func:`cavsim3d.analysis.bunch_train_spectrum` gives them for a
         bunch train).  With every port mode matched, the beam sends the wave
         ``b = k I_p`` into a port mode (S~_CSC = [[S, k], [h, z_b]],
-        docs/theory/beam.md section 9.8), which carries
+        docs/theory/generalised_matrices.md section 10.4), which carries
 
             P = |k|^2 |I_p|^2 Re(Z_ref) / (2 |Z_ref|)
 
@@ -1677,7 +1714,7 @@ class BeamResultMixin:
 
 
 # =============================================================================
-# Joining segments through their CSC-BEAM matrices (§9.10)
+# Joining segments through their CSC-BEAM matrices (generalised_matrices.md §10.6)
 # =============================================================================
 
 #: memory [bytes] of the stacked block matrices a join builds at once
@@ -1688,7 +1725,7 @@ def join_s_csc(blocks: List[np.ndarray], modes: List[List[int]],
                  pairs: List[Tuple[int, int]], external: List[int],
                  col_phase: Optional[List[np.ndarray]] = None,
                  row_phase: Optional[List[np.ndarray]] = None) -> np.ndarray:
-    """S~_CSC of segments joined at their cuts (docs/theory/beam.md §9.10).
+    """S~_CSC of segments joined at their cuts (docs/theory/generalised_matrices.md §10.6).
 
     ``blocks[d]``: S~_CSC of segment d, (n_f, P_d + L, P_d + S); ``modes[d]``:
     the global index of each of its P_d port modes; ``pairs``: the global
@@ -1697,7 +1734,7 @@ def join_s_csc(blocks: List[np.ndarray], modes: List[List[int]],
 
     A segment solved with the beams' global phase (one coordinate for the
     whole model) sees the same beam current as the others, and the beam
-    voltages of the segments add: d = (1, 1, ...) in §9.10.  A segment solved
+    voltages of the segments add: d = (1, 1, ...) in §10.6.  A segment solved
     in its own frame, shifted by z_d along the axis, gets the phase of its
     position: ``col_phase[d]`` (n_f, S) multiplies its beam columns
     (exp(-j k_b z_d)) and ``row_phase[d]`` (n_f, L) its path rows

@@ -21,7 +21,7 @@ config written for the full-order solve: its full-order options have no effect t
 | `fmin`, `fmax` | float | required | band, in GHz; finite, `0 < fmin <= fmax` |
 | `nsamples` | int | 100 | number of equally spaced frequencies, `fmin` and `fmax` included (a whole number >= 1) |
 | `rerun` | None, bool | `None` | `None`: reuse stored results for the same request, recompute when it changed. `True`: always recompute (also ignores an interrupted sweep's samples). `False`: keep stored results whatever the request |
-| `verbose` | None, bool | `None` | `True`: per-sample progress in the output, for this solve. `None`: the console setting of `cavsim3d.utils.printing.set_verbosity` |
+| `verbose` | None, bool | `None` | `True`: more detail in the output of this solve, such as a line per sample. `None`: as set with `cavsim3d.set_verbose()` ([What the code prints](../how-to/output.md)) |
 
 ### Discretisation
 

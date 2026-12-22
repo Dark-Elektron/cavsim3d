@@ -68,12 +68,13 @@ def test_the_notebook_banner_shows_when_a_project_is_created_only(tmp_path, monk
     monkeypatch.setattr(IPython.display, "display",
                         lambda obj: shown.append((obj.data, capsys.readouterr().out)))
     EMProject(name="banner", base_dir=tmp_path)            # created: banner
-    assert "Creating new project" in capsys.readouterr().out
+    said = " ".join(capsys.readouterr().out.split())       # a long path wraps the line
+    assert "Project banner · created in" in said
     EMProject(name="banner", base_dir=tmp_path)            # reopened: none
     assert len(shown) == 1
     html, printed_before = shown[0]
     assert "CAVSIM-3D" in html and "height: 18px" in html
-    assert "Creating new project" not in printed_before    # the banner comes first
+    assert "created in" not in printed_before    # the banner comes first
 
 
 def test_the_project_class_is_exported_and_loaded_on_first_use():
@@ -95,18 +96,18 @@ def test_importing_leaves_the_host_stdout_alone():
 
 def test_messages_go_to_the_current_stdout_once_and_without_colour(capsys):
     assert logging.getLogger("cavsim3d").propagate is False
-    pr.milestone("hello from cavsim3d")
+    pr.notice("hello from cavsim3d")
     out = capsys.readouterr().out
-    assert out.count("hello from cavsim3d") == 1
+    assert out.count("Hello from cavsim3d") == 1
     assert "\x1b[" not in out                   # captured output is not a terminal
 
 
 def test_colour_follows_force_color_and_no_color(capsys, monkeypatch):
     monkeypatch.setenv("FORCE_COLOR", "1")
-    pr.milestone("coloured")
+    pr.notice("coloured")
     assert "\x1b[" in capsys.readouterr().out
     monkeypatch.setenv("NO_COLOR", "1")
-    pr.milestone("plain")
+    pr.notice("plain")
     assert "\x1b[" not in capsys.readouterr().out
 
 
@@ -115,10 +116,24 @@ def test_output_never_fails_on_characters_the_stream_cannot_encode(monkeypatch):
     stream = io.TextIOWrapper(raw, encoding="cp1252")
     monkeypatch.setattr(sys, "stdout", stream)
     pr.echo("σ ─ ✅")
-    pr.warning("⚠ done")
+    pr.notice("⚠ done")
     stream.flush()
     text = raw.getvalue().decode("cp1252")
     assert "?" in text and "done" in text
+
+
+def test_a_warning_never_fails_on_characters_the_stream_cannot_encode():
+    result = _python(
+        "import io, sys, warnings\n"
+        "warnings.simplefilter('always')\n"
+        "raw = io.BytesIO()\n"
+        "sys.stderr = io.TextIOWrapper(raw, encoding='cp1252')\n"
+        "from cavsim3d.utils import printing as pr\n"
+        "pr.warning('\\u26a0 done')\n"
+        "sys.stderr.flush()\n"
+        "text, sys.stderr = raw.getvalue().decode('cp1252'), sys.__stderr__\n"
+        "assert '?' in text and 'done' in text, text\n")
+    assert result.returncode == 0, result.stderr[-2000:]
 
 
 def test_verbose_applies_to_one_solve_only(tmp_path):
@@ -129,9 +144,9 @@ def test_verbose_applies_to_one_solve_only(tmp_path):
     pr.set_verbosity(True)
     try:
         p.fds.solve(fmin=1.8, fmax=2.4, nsamples=3, order=1, verbose=False)
-        assert pr.console_handler.level == pr.VERBOSE     # restored after the solve
+        assert pr.is_verbose()                            # restored after the solve
         p.fds.solve(fmin=1.8, fmax=2.4, nsamples=3, order=1, rerun=True)
-        assert pr.console_handler.level == pr.VERBOSE     # not given: left as set
+        assert pr.is_verbose()                            # not given: left as set
     finally:
         pr.set_verbosity(False)
 

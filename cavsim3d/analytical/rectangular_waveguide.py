@@ -6,7 +6,7 @@ from cavsim3d.core.constants import c0, mu0, Z0
 import itertools
 from cavsim3d.utils.plot_mixin import PlotMixin
 from collections import defaultdict
-import cavsim3d.utils.printing as pr
+from cavsim3d.utils.views import table
 
 
 
@@ -463,32 +463,17 @@ class RWGAnalytical(PlotMixin):
         """Print a formatted table of port eigenmodes."""
         modes = self.port_eigenmodes(n_modes=n_modes, max_index=max_index)
 
-        print("\n" + "=" * 80)
-        print("Rectangular Waveguide Port Eigenmodes")
-        print(f"Cross-section: a = {self.a*1e3:.2f} mm, b = {self.b*1e3:.2f} mm")
-        print("=" * 80)
-        pr.echo(f"{'Rank':<6} {'Mode':<10} {'Type':<6} {'(m,n)':<10} "
-              f"{'fc [GHz]':<12} {'kc [rad/m]':<14} {'λc [mm]':<12}")
-        print("-" * 80)
-
-        for i, mode in enumerate(modes, 1):
-            lc_mm = mode['lambda_c'] * 1e3 if mode['lambda_c'] < np.inf else np.inf
-            print(f"{i:<6} {mode['label']:<10} {mode['type']:<6} "
-                  f"({mode['m']},{mode['n']}){'':>5} "
-                  f"{mode['fc']:<12.4f} {mode['kc']:<14.4f} {lc_mm:<12.2f}")
-
-        print("=" * 80)
-
         groups = defaultdict(list)
         for mode in modes:
             groups[round(mode['fc'], 6)].append(mode['label'])
-
-        print("\nDegenerate mode groups (same cutoff frequency):")
-        print("-" * 40)
-        for fc, labels in sorted(groups.items()):
-            if len(labels) > 1:
-                print(f"  fc = {fc:.4f} GHz: {', '.join(labels)}")
-        print("=" * 80)
+        same = [f"{', '.join(labels)} ({fc:.4f} GHz)"
+                for fc, labels in sorted(groups.items()) if len(labels) > 1]
+        table('Port modes of the rectangular waveguide',
+              (f"a {self.a*1e3:.2f} mm", f"b {self.b*1e3:.2f} mm"),
+              ('rank', 'mode', '(m,n)', 'cutoff [GHz]', 'kc [rad/m]', 'wavelength [mm]'),
+              [(i, m['label'], f"({m['m']},{m['n']})", f"{m['fc']:.4f}", f"{m['kc']:.4f}",
+                f"{m['lambda_c'] * 1e3:.2f}") for i, m in enumerate(modes, 1)],
+              ["with the same cutoff: " + " · ".join(same)] if same else ())
 
     # =========================================================================
     # Cavity eigenfrequency methods (3D resonant modes)
@@ -693,15 +678,11 @@ class RWGAnalytical(PlotMixin):
         """Print a formatted table of cavity eigenfrequencies."""
         results = self.all_eigenfrequencies(n_modes=n_modes, max_index=max_index,
                                             return_format='list')
-        print("\n" + "=" * 90)
-        print("Rectangular Cavity Eigenfrequencies")
-        print(f"Dimensions: a={self.a*1e3:.1f}mm, b={self.b*1e3:.1f}mm, L={self.L*1e3:.1f}mm")
-        print("=" * 90)
-        print(f"{'Rank':<6} {'Frequency [GHz]':<18} {'k [rad/m]':<15} {'Modes'}")
-        print("-" * 90)
-        for i, (f, k, mode_string, _) in enumerate(results, 1):
-            print(f"{i:<6} {f:<18.6f} {k:<15.4f} {mode_string}")
-        print("=" * 90)
+        table('Resonant frequencies of the rectangular cavity',
+              (f"a {self.a*1e3:.1f} mm", f"b {self.b*1e3:.1f} mm", f"length {self.L*1e3:.1f} mm"),
+              ('rank', 'f [GHz]', 'k [rad/m]', 'modes'),
+              [(i, f"{f:.6f}", f"{k:.4f}", mode_string)
+               for i, (f, k, mode_string, _) in enumerate(results, 1)])
 
     # =========================================================================
     # PlotMixin interface — lazy compute + required properties
@@ -946,31 +927,18 @@ def print_eigenfrequency_comparison(
     matches, errors, unmatched = compare_eigenfrequencies(fem_freqs, a, L, b, n_modes)
     b_str = f"{b*1e3:.1f}" if b is not None else f"{a*0.5e3:.1f}"
 
-    print("\n" + "=" * 85)
-    print("Eigenfrequency Comparison: FEM vs Analytical")
-    print(f"Dimensions: a={a*1e3:.1f}mm, b={b_str}mm, L={L*1e3:.1f}mm")
-    print("=" * 85)
-    print(f"{'Index':<6} {'FEM [GHz]':<14} {'Analytical [GHz]':<18} "
-          f"{'Mode(s)':<25} {'Error [%]':<10}")
-    print("-" * 85)
-
-    for idx in sorted(matches.keys()):
-        m = matches[idx]
-        print(f"{idx:<6} {m['fem_freq']:<14.4f} {m['anal_freq']:<18.4f} "
-              f"{m['mode']:<25} {m['error']*100:<10.2f}")
-
+    notes = []
     if len(unmatched) > 0:
-        print("-" * 85)
-        print("Unmatched FEM frequencies:")
-        for idx in unmatched[:10]:
-            print(f"  Index {idx}: {fem_freqs[idx]:.4f} GHz")
-
+        notes.append("without an analytical match: " + ", ".join(
+            f"{fem_freqs[i]:.4f} GHz (index {i})" for i in unmatched[:10]))
     if len(errors) > 0:
-        print("-" * 85)
-        print(f"Matched modes: {len(errors)}/{len(fem_freqs)}")
-        print(f"Mean error: {np.mean(errors)*100:.2f}%")
-        print(f"Max error:  {np.max(errors)*100:.2f}%")
-    print("=" * 85)
+        notes.append(f"{len(errors)} of {len(fem_freqs)} modes matched · mean error "
+                     f"{np.mean(errors)*100:.2f}% · largest {np.max(errors)*100:.2f}%")
+    table('Resonant frequencies, computed and analytical',
+          (f"a {a*1e3:.1f} mm", f"b {b_str} mm", f"length {L*1e3:.1f} mm"),
+          ('index', 'computed [GHz]', 'analytical [GHz]', 'modes', 'error [%]'),
+          [(i, f"{m['fem_freq']:.4f}", f"{m['anal_freq']:.4f}", m['mode'],
+            f"{m['error']*100:.2f}") for i, m in sorted(matches.items())], notes)
 
 
 def print_port_eigenmode_comparison(
@@ -983,29 +951,15 @@ def print_port_eigenmode_comparison(
     b_val = b if b is not None else a / 2
     matches, errors, unmatched = compare_port_eigenmodes(fem_cutoffs, a, b, n_modes)
 
-    print("\n" + "=" * 85)
-    print("Port Eigenmode Comparison: FEM vs Analytical")
-    print(f"Cross-section: a={a*1e3:.2f}mm, b={b_val*1e3:.2f}mm")
-    print("=" * 85)
-    print(f"{'Index':<6} {'FEM fc [GHz]':<14} {'Anal fc [GHz]':<14} "
-          f"{'Mode':<10} {'Type':<6} {'(m,n)':<10} {'Error [%]':<10}")
-    print("-" * 85)
-
-    for idx in sorted(matches.keys()):
-        m = matches[idx]
-        print(f"{idx:<6} {m['fem_fc']:<14.4f} {m['anal_fc']:<14.4f} "
-              f"{m['mode']:<10} {m['type']:<6} ({m['m']},{m['n']}){'':>4} "
-              f"{m['error']*100:<10.2f}")
-
+    notes = []
     if len(unmatched) > 0:
-        print("-" * 85)
-        print("Unmatched FEM cutoff frequencies:")
-        for idx in unmatched[:10]:
-            print(f"  Index {idx}: {fem_cutoffs[idx]:.4f} GHz")
-
+        notes.append("without an analytical match: " + ", ".join(
+            f"{fem_cutoffs[i]:.4f} GHz (index {i})" for i in unmatched[:10]))
     if len(errors) > 0:
-        print("-" * 85)
-        print(f"Matched modes: {len(errors)}/{len(fem_cutoffs)}")
-        print(f"Mean error: {np.mean(errors)*100:.2f}%")
-        print(f"Max error:  {np.max(errors)*100:.2f}%")
-    print("=" * 85)
+        notes.append(f"{len(errors)} of {len(fem_cutoffs)} modes matched · mean error "
+                     f"{np.mean(errors)*100:.2f}% · largest {np.max(errors)*100:.2f}%")
+    table('Port modes, computed and analytical',
+          (f"a {a*1e3:.2f} mm", f"b {b_val*1e3:.2f} mm"),
+          ('index', 'computed [GHz]', 'analytical [GHz]', 'mode', '(m,n)', 'error [%]'),
+          [(i, f"{m['fem_fc']:.4f}", f"{m['anal_fc']:.4f}", m['mode'], f"({m['m']},{m['n']})",
+            f"{m['error']*100:.2f}") for i, m in sorted(matches.items())], notes)

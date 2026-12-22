@@ -7,6 +7,9 @@ from typing import Optional, Dict, List, Tuple, Union, Any
 import scipy.sparse as sp
 import inspect
 
+import cavsim3d.utils.printing as pr
+from cavsim3d.utils.views import table
+
 
 def draw(obj, *args, **kwargs) -> None:
     """Draw a field, mesh or geometry in NGSolve's WebGUI.
@@ -409,7 +412,9 @@ class DataExtractor:
             return None
 
         except Exception as e:
-            print(f"Warning: Could not extract resonant frequencies: {e}")
+            pr.warning("The resonant frequencies of this model cannot be read",
+                       context=DataExtractor.get_label(source), exc=e,
+                       note="It is left out of the comparison.")
             return None
 
 
@@ -767,24 +772,9 @@ class EigenfrequencyPlotter:
             min_eigenvalue: float = 1.0
     ) -> None:
         """Print eigenfrequency comparison table."""
-        print("\n" + "=" * 80)
-        print(f"Eigenfrequency Comparison (first {n_modes} modes)")
-        print("=" * 80)
-
-        # Build header
-        header = f"{'Mode':<6}"
-        if analytical is not None:
-            header += f"{'Analytical':<15}"
-
-        for idx, source in enumerate(sources):
-            label = labels[idx] if labels and idx < len(labels) else DataExtractor.get_label(source)
-            header += f"{label:<15}"
-
-        if analytical is not None and len(sources) > 0:
-            header += f"{'Error (%)':<12}"
-
-        print(header)
-        print("-" * 80)
+        headers = (['mode'] + (['analytical [GHz]'] if analytical is not None else [])
+                   + [f"{labels[i] if labels and i < len(labels) else DataExtractor.get_label(s)}"
+                      " [GHz]" for i, s in enumerate(sources)])
 
         # Get analytical frequencies (limited to n_modes)
         anal_freqs = None
@@ -809,31 +799,21 @@ class EigenfrequencyPlotter:
                 freqs = freqs[:n_modes]
             all_freqs.append(freqs if freqs is not None else np.array([]))
 
-        # Print rows
+        if anal_freqs is not None and all_freqs:
+            headers.append('error [%]')            # of the first source
+        rows = []
         for i in range(n_modes):
-            row = f"{i:<6}"
-
-            if anal_freqs is not None and i < len(anal_freqs):
-                row += f"{anal_freqs[i] / 1e9:<15.4f}"
-            elif anal_freqs is not None:
-                row += f"{'N/A':<15}"
-
-            errors = []
-            for freqs in all_freqs:
-                if i < len(freqs):
-                    row += f"{freqs[i] / 1e9:<15.4f}"
-                    if anal_freqs is not None and i < len(anal_freqs):
-                        err = abs(freqs[i] - anal_freqs[i]) / anal_freqs[i] * 100
-                        errors.append(err)
-                else:
-                    row += f"{'N/A':<15}"
-
-            if errors:
-                row += f"{errors[0]:<12.2f}"
-
-            print(row)
-
-        print("=" * 80)
+            row = [i]
+            if analytical is not None:
+                row.append(f"{anal_freqs[i] / 1e9:.4f}"
+                           if anal_freqs is not None and i < len(anal_freqs) else '-')
+            row += [f"{f[i] / 1e9:.4f}" if i < len(f) else '-' for f in all_freqs]
+            if anal_freqs is not None and all_freqs:
+                known = i < len(anal_freqs) and i < len(all_freqs[0])
+                row.append(f"{abs(all_freqs[0][i] - anal_freqs[i]) / anal_freqs[i] * 100:.2f}"
+                           if known else '-')
+            rows.append(row)
+        table('Resonant frequencies', (f"first {n_modes} modes",), headers, rows)
 
 
 class WaveImpedancePlotter:

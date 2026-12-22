@@ -37,6 +37,15 @@ def test_solve_rejects_a_misspelt_option_and_suggests_the_right_one(tmp_path):
         p.fds.solve(config=dict(CFG, per_domian=False))
 
 
+def test_hcurlamg_preconditioner_is_refused_before_it_crashes(tmp_path):
+    # NGSolve's HCurlAMG takes the process down above order 1
+    p = EMProject("amg", base_dir=tmp_path, overwrite=True)
+    p.geometry = _guide()
+    with pytest.raises(ValueError, match="'hcurlamg' is not available.*'bddc'"):
+        p.fds.solve(config=dict(CFG, order=2, solver_type='iterative',
+                                iterative_opts={'precond': 'hcurlamg'}))
+
+
 def test_reduced_models_accept_a_reused_config_but_not_typos(solved):
     rom = solved.fds.fom.reduce(tol=1e-6)
     rom.solve(config=CFG)                 # full-order options: accepted, no effect

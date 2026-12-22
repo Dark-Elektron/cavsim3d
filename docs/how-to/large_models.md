@@ -18,8 +18,8 @@ settings.
 proj.fds.solve(fmin=1.0, fmax=1.8, nsamples=12, solver_type="direct")
 ```
 
-`"auto"` prints its choice next to the memory estimate and the free memory
-(`Auto solver: ... unknowns, a factorisation needs about ... GB of ... GB free`).
+The line of the sweep names the solver used, and when `"auto"` picks the iterative one,
+why: the memory a factorisation needs and the free memory.
 A factorisation serves every right-hand side of a sample (each port mode, each beam) and
 does not slow down near resonances, so it is preferred whenever it fits; its memory grows
 faster than the model (about the 1.4th power of the unknowns).
@@ -38,17 +38,13 @@ relative to the right-hand side. After a sweep, plot how each sample converged:
 proj.fds.fom.plot_residual(per_excitation=True)      # proj.fds.foms.plot_residual() for several parts
 ```
 
-A sample that stops at `maxsteps` without reaching `tol` is not converged: raise
-`maxsteps`, or switch to `"direct"` for that model. A COCG solve that GMRES had to finish
-is reported in the progress output (`verbose=True`) as "finished by GMRES".
+A sample that stops at `maxsteps` without reaching `tol` is not converged. A warning says
+how many solves of the sweep did: raise `maxsteps`, or switch to `"direct"` for that model.
 
 ## Save memory
 
 - Keep the default first-kind elements (`nedelec="first"`): about a third fewer unknowns
   than `"second"` at order 2.
-- With `nedelec="second"` the direct solver stores and factorises the symmetric matrix as
-  symmetric (same speed, half the memory); with `"first"` the full matrix factorises
-  faster.
 - Lower `order` and refine the mesh only where the field varies fast
   ([How to choose the mesh size and element order](mesh_and_order.md)).
 - Cut the model into parts or domains and solve them one at a time
@@ -70,9 +66,9 @@ See [How to build a reliable reduced model](reduce_well.md).
 
 ## Follow a long sweep and survive interruptions
 
-```python
-proj.fds.solve(fmin=1.0, fmax=1.8, nsamples=12, verbose=True)   # per-sample progress
-```
+While a sweep runs, a line at the bottom of the output counts the samples done and
+estimates the time left. `verbose=True` also leaves a line for each sample
+([What the code prints](output.md)).
 
 Every finished sample is written to `fds/checkpoint/`. After a crash or a stopped kernel,
 reopen the project and call `solve()` with the same request: only the missing samples are

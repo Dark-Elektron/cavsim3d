@@ -4,7 +4,6 @@ import numpy as np
 import hashlib
 import json
 import shutil
-import warnings
 from pathlib import Path
 from datetime import datetime
 from ngsolve import Mesh, BND, Integrate, specialcf
@@ -16,6 +15,7 @@ from .component_registry import (
     get_global_cache, CachedSolution
 )
 import cavsim3d.utils.printing as pr
+import cavsim3d.utils.progress as live
 from cavsim3d.utils.names import is_port_name
 
 
@@ -154,15 +154,14 @@ def _curve_with_fallback(mesh, order: int, known: Optional[int] = None, shape=No
             mesh.Curve(k)
         except Exception:
             continue
-        warnings.warn(
-            f"Curving the mesh to order {order} failed ({error}); it is curved to "
-            f"order {k} instead.{_sliver_note(shape)} Pass curve_order={k} to "
-            f"generate_mesh() to ask for that directly.", UserWarning, stacklevel=3)
+        pr.warning(f"Curving the mesh to order {order} failed: it is curved to order {k}",
+                   exc=error, note=_sliver_note(shape).strip(),
+                   hint=f"Pass `curve_order={k}` to `generate_mesh()` to ask for that directly.")
         return k
     raise error
 
 
-class BaseGeometry(ABC, TaggableMixin):
+class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
     """
     Abstract base class for all geometries with tagging support.
     
@@ -271,8 +270,7 @@ class BaseGeometry(ABC, TaggableMixin):
                 if refined_max['face'] is not None: extreme_max = refined_max
 
         except Exception as e:
-            print(f"  [Warning] get_extreme_faces Exception: {e}")
-            pass
+            pr.debug(f"end faces along {axis} not found: {e}")
             
         result = {}
         if extreme_min['face']:
@@ -312,17 +310,27 @@ class BaseGeometry(ABC, TaggableMixin):
         if self.geo is None:
             self.build()
 
-        if maxh:
-            self._warn_if_maxh_non_binding(maxh)
-            self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(maxh=maxh, curvaturesafety=curvaturesafety))
-        else:
-            self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(curvaturesafety=curvaturesafety))
+        with live.progress('Mesh', getattr(self, '_mesh_subject', '')
+                           or type(self).__name__) as run:
+            run.stage('volume mesh')
+            if maxh:
+                self._warn_if_maxh_non_binding(maxh)
+                self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(
+                    maxh=maxh, curvaturesafety=curvaturesafety))
+            else:
+                self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(
+                    curvaturesafety=curvaturesafety))
 
-        # a replayed mesh starts at the order it reached when it was made
-        known, self._curve_order_known = getattr(self, '_curve_order_known', None), None
-        self.curve_order = _curve_with_fallback(self.mesh, curve_order, known=known,
-                                                shape=self.geo)
-        self.curve_order_requested = curve_order
+            # a replayed mesh starts at the order it reached when it was made
+            known, self._curve_order_known = getattr(self, '_curve_order_known', None), None
+            run.stage('curving')
+            self.curve_order = _curve_with_fallback(self.mesh, curve_order, known=known,
+                                                    shape=self.geo)
+            self.curve_order_requested = curve_order
+            self._mesh_summary = (f"{self.mesh.ne:,} elements",
+                                  f"maxh {maxh:g} m" if maxh else '',
+                                  f"curve order {self.curve_order}")
+            run.summary(*self._mesh_summary)
         # Port/boundary lists are cached from the mesh; a new mesh invalidates them.
         self._ports = None
         self._boundaries = None
@@ -345,11 +353,9 @@ class BaseGeometry(ABC, TaggableMixin):
         except Exception:
             return
         if extent > 0 and maxh > 2 * extent:
-            warnings.warn(
-                f"maxh={maxh:g} m is larger than the geometry (largest extent "
-                f"{extent:.4g} m) and will not constrain the mesh. maxh is in "
-                f"metres -- did you mean {maxh * 1e-3:g} (i.e. {maxh:g} mm)?",
-                UserWarning, stacklevel=3)
+            pr.warning(f"maxh={maxh:g} m is larger than the geometry: it does not limit the mesh",
+                       context=f"largest extent {extent:.4g} m",
+                       hint=f"maxh is in metres: `maxh={maxh * 1e-3:g}` is {maxh:g} mm.")
 
     # === Materials ===
 
@@ -495,8 +501,12 @@ class BaseGeometry(ABC, TaggableMixin):
                 pass
 
         self.mesh = None  # invalidate
-        print(f"Local mesh refinement maxh={maxh} applied to "
-              f"{n_faces} face(s) and {n_solids} solid(s) matching '{pattern}'")
+        if n_faces or n_solids:
+            live.line('Local mesh size', '', f"maxh {maxh:g} m", f"'{pattern}'",
+                      pr.plural(n_faces, 'face') if n_faces else '',
+                      pr.plural(n_solids, 'solid') if n_solids else '')
+        else:
+            pr.warning(f"No face or solid is named '{pattern}': the mesh size is unchanged")
         self._record('set_local_mesh_refinement', pattern=pattern, maxh=maxh)
         return self
 
@@ -619,7 +629,36 @@ class BaseGeometry(ABC, TaggableMixin):
             path = path.with_suffix(ext)
         path.parent.mkdir(parents=True, exist_ok=True)
         writer(path)
-        print(f"Saved to: {path}")
+        live.line(f"{format.upper()} file", str(path))
+
+    def _write_step(self, path: Path) -> bool:
+        """Write the shape as STEP for other tools. A failure is a warning: the
+        project rebuilds the geometry from its history, not from this file."""
+        if self.geo is None:
+            return False
+        try:
+            self.geo.WriteStep(str(path))
+        except Exception as exc:
+            pr.warning("Could not write the STEP file", context=str(path), exc=exc,
+                       note="The project itself is saved: only this file is missing.")
+            return False
+        return True
+
+    def _save_step_and_history(self, project_path) -> None:
+        """Save the shape as STEP, with the history that rebuilds it."""
+        geo_dir = Path(project_path) / 'geometry'
+        geo_dir.mkdir(parents=True, exist_ok=True)
+        self._write_step(geo_dir / 'cavsim3d.geometry.step')
+        meta = {
+            'type': type(self).__name__,
+            'module': type(self).__module__,
+            'source_link': None,
+            'source_filename': 'cavsim3d.geometry.step',
+            'source_hash': None,
+            'history': self._history,
+        }
+        with open(geo_dir / 'history.json', 'w') as f:
+            json.dump(meta, f, indent=2, default=str)
 
     def print_info(self) -> None:
         """Print detailed geometry information. Automatically builds if needed."""
@@ -629,34 +668,43 @@ class BaseGeometry(ABC, TaggableMixin):
             except Exception:
                 pass
 
-        class_name = self.__class__.__name__
-        
-        print("\n" + "=" * 70)
-        print(f"{class_name} Geometry Information")
-        print("=" * 70)
-        
-        print(f"Geometry type:          {class_name}")
-        print(f"Compute method:         {self.compute_method}")
-        print(f"Supports analytical:    {self.supports_analytical}")
-        print(f"Boundary condition:     {self.bc}")
-        
-        print("\nComponent Tag:")
-        print(f"  Full:                 {self.tag}")
-        print(f"  Geometry hash:        {self.tag.geometry_hash[:16]}...")
+        pr.show(self._view_message())
+
+    #: What can be typed on a geometry, for its view.
+    _MEMBERS = {'look at': ('show()', "show('mesh')"),
+                'next': ('set_materials()', 'generate_mesh()')}
+
+    def _view_items(self) -> List[pr.Item]:
+        """The rows of the view that describe the shape."""
+        items = []
+        if self.geo is not None:
+            try:
+                lo, hi = self.geo.bounding_box
+                items.append(pr.Item('size', aside=' × '.join(
+                    f"{(hi[i] - lo[i]) * 1e3:.4g}" for i in range(3)) + ' mm'))
+                names = sorted({s.name for s in self.geo.solids if s.name})
+                items.append(pr.Item('solids', aside=f"{len(list(self.geo.solids))}"
+                                     + (f": {', '.join(names[:8])}" if names else '')
+                                     + (', ...' if len(names) > 8 else '')))
+            except Exception:
+                pass
+        return items
+
+    def _view_message(self) -> pr.Message:
+        items = [pr.Item('state', aside='not built yet')] if self.geo is None \
+            else self._view_items()
+        if self.mesh is not None:
+            items += [pr.Item('ports', aside=', '.join(map(str, self.ports)) or 'none'),
+                      pr.Item('mesh', aside=f"{self.mesh.ne:,} elements · curve order "
+                              f"{getattr(self, 'curve_order', 1)}")]
+        else:
+            items.append(pr.Item('mesh', aside='none yet'))
         if self.custom_tag:
-            print(f"  Custom tag:           {self.custom_tag}")
-        
-        has_cached = self.has_cached_solution()
-        print(f"\nCache status:           {'CACHED' if has_cached else 'NOT CACHED'}")
-        
-        has_mesh = self.mesh is not None
-        print(f"\nMesh generated:         {has_mesh}")
-        if has_mesh:
-            print(f"  Vertices:             {self.mesh.nv:,}")
-            print(f"  Elements:             {self.mesh.ne:,}")
-            print(f"  Ports:                {self.ports}")
-        
-        print("=" * 70)
+            items.append(pr.Item('tag', aside=str(self.custom_tag)))
+        items.append(pr.Item(''))
+        items += [pr.Item(label, note='  '.join(f'`{n}`' for n in names))
+                  for label, names in self._MEMBERS.items()]
+        return pr.Message(None, type(self).__name__, (), items)
 
     # === History system ===
 
@@ -867,36 +915,32 @@ class BaseGeometry(ABC, TaggableMixin):
         source_path = Path(self._source_link)
 
         if not source_path.exists():
-            print(f"\nLinked source geometry not found: {source_path}")
-            print("  The original CAD file has been moved or deleted.")
-            print("  The project's saved local copy will be used.\n")
-            print("  Options:")
-            print("    [1] Break link (stop checking in the future)")
-            print("    [2] Keep link (ask again next time)")
-            choice = ask_choice("  Choice", ("1", "2"), default="2")
+            pr.warning("The CAD file this project was made from is gone", context=str(source_path),
+                       note="It was moved or deleted. The project's own copy is used.")
+            choice = ask_choice("[1] stop checking for it  [2] check again next time\nChoice",
+                                ("1", "2"), default="2")
             if choice == '1':
                 self._break_source_link(history_file)
-                print("  Link broken. Using local copy only.")
-            else:
-                print("  Link preserved. Will check again next time.")
             return False
 
         # Source exists — check for changes
         try:
             current_hash = self._file_hash(source_path)
         except Exception as e:
-            warnings.warn(f"Could not verify source geometry hash: {e}")
+            pr.warning("Could not read the CAD file this project was made from",
+                       context=str(source_path), exc=e,
+                       note="Whether it changed is unknown. The project's own copy is used.")
             return False
         if self._source_hash is None or current_hash == self._source_hash:
             return False
 
-        pr.echo(f"\n⚠ Linked source geometry has been modified: {source_path}")
-        print("  The original CAD file has changed since the project was saved.")
-        print("  Options:")
-        pr.echo("    [1] Update (replace local copy with new file — invalidates results)")
-        print("    [2] Keep local (ignore changes, use saved copy)")
-        print("    [3] Break link (stop checking in the future)")
-        choice = ask_choice("  Choice", ("1", "2", "3"), default="2")
+        pr.warning("The CAD file this project was made from has changed",
+                   context=str(source_path),
+                   note="The project keeps its own copy, as it was, unless you choose to update.")
+        choice = ask_choice("[1] update: take the new file, deleting the mesh and results\n"
+                            "[2] keep the project's copy  "
+                            "[3] keep it and stop checking\nChoice",
+                            ("1", "2", "3"), default="2")
         if choice == '1':
             # Copy new source into project
             source_filename = f'source_model{source_path.suffix}'
@@ -906,13 +950,10 @@ class BaseGeometry(ABC, TaggableMixin):
             self._update_link_in_history(geo_dir)
             # The mesh and results belong to the old geometry
             self._delete_project_results(project_path)
-            print("  Updated to new geometry. Mesh and results invalidated.")
+            live.line('CAD file', source_path.name, 'updated', 'mesh and results deleted')
             return True
         if choice == '3':
             self._break_source_link(history_file)
-            print("  Link broken. Using local copy only.")
-        else:
-            print("  Keeping local copy. Original changes ignored.")
         return False
 
     def _break_source_link(self, history_file: Path) -> None:

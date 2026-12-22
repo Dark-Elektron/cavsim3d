@@ -157,7 +157,7 @@ class ReducedStructure:
         try:
             return self.ports.index(port_name)
         except ValueError:
-            raise KeyError(f"Port '{port_name}' not found. Available: {self.ports}")
+            raise KeyError(f"Port '{port_name}' not found. Available: {self.ports}") from None
 
     def get_port_mode_column(self, port_name: str, mode: int = 0) -> int:
         """Get column index in Brd for a specific port-mode combination."""

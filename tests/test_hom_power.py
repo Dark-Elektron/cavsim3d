@@ -69,7 +69,7 @@ def test_reduced_and_joined_models_give_the_same_power(tmp_path, monkeypatch):
     for lab in P_join['P_mode']:
         np.testing.assert_allclose(P_red['P_lines'][lab], P_join['P_lines'][lab],
                                    rtol=0, atol=1e-4 * P_join['P_total'])
-    # saved with S~ and read back with it
+    # saved with S~_CSC and read back with it
     from cavsim3d.solvers import beam as bm
     from cavsim3d.solvers.concatenation import ConcatenatedSystem
     folder, _ = concat._results_dir()

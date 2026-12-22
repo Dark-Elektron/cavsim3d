@@ -138,6 +138,7 @@ nav:
       - Run large models: how-to/large_models.md
       - Control recomputation and resume a sweep: how-to/rerun_and_resume.md
       - Build a reliable reduced model: how-to/reduce_well.md
+      - Read and control the output: how-to/output.md
       - Get the figures of merit of resonances: how-to/resonance_figures.md
       - Compute the beam impedance: how-to/beam_impedance.md
       - Compare with CST Studio Suite: how-to/compare_with_cst.md
@@ -161,7 +162,9 @@ nav:
       - "7. Concatenation": theory/concatenation.md
       - "8. Resonant modes": theory/resonances.md
       - "9. Beam excitation": theory/beam.md
-      - "10. Model order reduction with the beam": theory/beam_reduction.md
+      - "10. Generalised matrices": theory/generalised_matrices.md
+      - "11. Conversions between the generalised matrices": theory/beam_conversions.md
+      - "12. Model order reduction with the beam": theory/beam_reduction.md
   - Reference:
       - reference/index.md
       - solve() options: reference/solve_options.md

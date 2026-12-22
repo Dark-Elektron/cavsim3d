@@ -6,6 +6,8 @@ from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from cavsim3d.core.constants import Z0
+from cavsim3d.utils.printing import echo, read_log, warning
+from cavsim3d.utils.views import PipelineObject
 
 
 class ParameterConverter:
@@ -137,7 +139,7 @@ class ParameterConverter:
         S_bot = np.hstack([S21_c, S22_c])
         return np.vstack([S_top, S_bot])
 
-class BaseEMSolver(ABC):
+class BaseEMSolver(PipelineObject, ABC):
     """
     Abstract base class for electromagnetic solvers.
 
@@ -227,15 +229,19 @@ class BaseEMSolver(ABC):
         """
         raise NotImplementedError
 
+    def _eigenvalues(self, **kwargs):
+        """The eigenvalues alone: an array, or one per domain."""
+        res = self.calculate_resonant_modes(**kwargs)
+        if isinstance(res, dict):
+            return {k: v[0] for k, v in res.items()}
+        return res[0]
+
     def get_eigenvalues(self, **kwargs):
         """Deprecated alias for calculate_resonant_modes."""
         import warnings
         warnings.warn("get_eigenvalues() is deprecated. Use calculate_resonant_modes() instead.",
                       DeprecationWarning, stacklevel=2)
-        res = self.calculate_resonant_modes(**kwargs)
-        if isinstance(res, dict):
-            return {k: v[0] for k, v in res.items()}
-        return res[0]
+        return self._eigenvalues(**kwargs)
 
     @abstractmethod
     def _get_port_impedance(self, port: str, mode: int, freq: float) -> complex:
@@ -260,6 +266,11 @@ class BaseEMSolver(ABC):
 
     # === Concrete implementations ===
 
+    def _no_results(self, what: str = "No results yet") -> Exception:
+        """The exception for a read before the solve, naming the call to run."""
+        return self._need(what, f"{self._typed()}.solve(fmin=..., fmax=..., nsamples=...)",
+                          error=ValueError)
+
     def _get_impedance_matrix(self, freq: float) -> np.ndarray:
         """
         Get diagonal reference impedance matrix at given frequency.
@@ -268,7 +279,7 @@ class BaseEMSolver(ABC):
         should override this method.
         """
         if self._Z_matrix is None:
-            raise ValueError("No Z-matrix available. Call solve() first.")
+            raise self._no_results("No Z-parameters yet")
 
         n_total = self._Z_matrix.shape[1]
 
@@ -457,7 +468,7 @@ class BaseEMSolver(ABC):
             Shape: (n_total_modes, n_total_modes)
         """
         if self._Z_matrix is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._no_results("No Z-parameters yet")
         if freq_idx < 0 or freq_idx >= len(self.frequencies):
             raise IndexError(f"freq_idx {freq_idx} out of range [0, {len(self.frequencies) - 1}]")
         return self._Z_matrix[freq_idx]
@@ -478,7 +489,7 @@ class BaseEMSolver(ABC):
             Shape: (n_total_modes, n_total_modes)
         """
         if self._S_matrix is None:
-            raise ValueError("No S-parameters available. Call solve() first.")
+            raise self._no_results("No S-parameters yet")
         if freq_idx < 0 or freq_idx >= len(self.frequencies):
             raise IndexError(f"freq_idx {freq_idx} out of range [0, {len(self.frequencies) - 1}]")
         return self._S_matrix[freq_idx]
@@ -498,7 +509,7 @@ class BaseEMSolver(ABC):
             S-parameter magnitude in dB vs frequency
         """
         if self._S_matrix is None:
-            raise ValueError("No S-parameters available. Call solve() first.")
+            raise self._no_results("No S-parameters yet")
         return 20 * np.log10(np.abs(self._S_matrix[:, i - 1, j - 1]) + 1e-15)
 
     def get_s_phase(self, i: int, j: int, degrees: bool = True) -> np.ndarray:
@@ -518,7 +529,7 @@ class BaseEMSolver(ABC):
             S-parameter phase vs frequency
         """
         if self._S_matrix is None:
-            raise ValueError("No S-parameters available. Call solve() first.")
+            raise self._no_results("No S-parameters yet")
         phase = np.angle(self._S_matrix[:, i - 1, j - 1])
         return np.degrees(phase) if degrees else phase
 
@@ -537,7 +548,7 @@ class BaseEMSolver(ABC):
             Z-parameter magnitude in dB vs frequency
         """
         if self._Z_matrix is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._no_results("No Z-parameters yet")
         return 20 * np.log10(np.abs(self._Z_matrix[:, i - 1, j - 1]) + 1e-15)
 
     def get_z_phase(self, i: int, j: int, degrees: bool = True) -> np.ndarray:
@@ -557,7 +568,7 @@ class BaseEMSolver(ABC):
             Z-parameter phase vs frequency
         """
         if self._Z_matrix is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._no_results("No Z-parameters yet")
         phase = np.angle(self._Z_matrix[:, i - 1, j - 1])
         return np.degrees(phase) if degrees else phase
 
@@ -588,7 +599,7 @@ class BaseEMSolver(ABC):
         elif param_type == 'S':
             data = self.S_dict
             if data is None:
-                raise ValueError("No S-parameters available.")
+                raise self._no_results("No S-parameters yet")
             if key not in data:
                 available = [k for k in data.keys() if k != 'frequencies']
                 raise KeyError(f"S-parameter '{key}' not found. Available: {available}")
@@ -610,7 +621,7 @@ class BaseEMSolver(ABC):
         freqs : ndarray
             Resonant frequencies in Hz (or rad/s if return_omega=True)
         """
-        eigs = self.get_eigenvalues()
+        eigs = self._eigenvalues()
 
         # Handle dict return from multi-domain solvers
         if isinstance(eigs, dict):
@@ -661,7 +672,7 @@ class BaseEMSolver(ABC):
         import matplotlib.pyplot as plt
 
         if self._S_matrix is None:
-            raise ValueError("No S-parameters available. Call solve() first.")
+            raise self._no_results("No S-parameters yet")
 
         figsize = kwargs.pop('figsize', (10, 6))
         if fig_ax is None:
@@ -734,7 +745,7 @@ class BaseEMSolver(ABC):
         import matplotlib.pyplot as plt
 
         if self._Z_matrix is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._no_results("No Z-parameters yet")
 
         figsize = kwargs.pop('figsize', (10, 6))
         if fig_ax is None:
@@ -949,25 +960,13 @@ class BaseEMSolver(ABC):
         return errors
 
     def print_info(self) -> None:
-        """Print solver information."""
-        print("\n" + "=" * 60)
-        print(f"{self.__class__.__name__} Information")
-        print("=" * 60)
-        print(f"Number of ports: {self.n_ports}")
-        print(f"Port names: {self.ports}")
-        print(f"Solution available: {self.frequencies is not None}")
-
-        if self.frequencies is not None:
-            print(f"Frequency range: {self.frequencies[0] / 1e9:.4f} - {self.frequencies[-1] / 1e9:.4f} GHz")
-            print(f"Number of samples: {len(self.frequencies)}")
-
-        print("=" * 60)
+        """Print what this model holds and what can be typed on it."""
+        echo(self)
 
     def print_log(self) -> None:
-        """Print the log file from the last solve, if it exists."""
-        from cavsim3d.utils.printing import read_log
-        log_path = getattr(self, '_log_path', None)
-        if log_path:
-            print(read_log(Path(log_path)))
-        else:
-            print("No log file available. Run solve() first.")
+        """Print the log of the last solve."""
+        if not self._log_path:
+            warning("No log yet", context=self._subject(),
+                    hint=f"`{self._typed()}.solve(...)` writes one.")
+            return
+        echo(read_log(Path(self._log_path)))

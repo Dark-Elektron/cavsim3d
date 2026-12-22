@@ -102,11 +102,12 @@ class SweepCheckpoint:
                             rec[name] = d[name]
                     done[int(d["index"])] = rec
             except Exception as e:                      # unreadable: recompute it
-                pr.warning(f"Ignoring unreadable checkpoint sample {f.name}: {e}")
+                pr.warning("A saved sample of the interrupted sweep cannot be read",
+                           context=(f.name,), exc=e, note="It is solved again.")
                 stale.append(f)
         if stale:
-            pr.info(f"  {len(stale)} checkpoint sample(s) in {self.folder} belong to a "
-                    f"different sweep; they are recomputed.")
+            pr.info(f"{pr.plural(len(stale), 'saved sample')} not used: the interrupted sweep "
+                    f"was a different one", context=(str(self.folder),))
             for f in stale:
                 f.unlink(missing_ok=True)
         return done

@@ -1,13 +1,13 @@
-# 10. Model Order Reduction with the Beam
+# 12. Model Order Reduction with the Beam
 
 The reduction of [§6](reduction.md) extends to the beam column of [§9](beam.md). A reduced model
 keeps two properties of §6. It is evaluated at any frequency of its band from small precomputed
 matrices, and it can be reloaded without the mesh. The beam column puts both at risk:
 
 1. Its field has prescribed, non-zero values on the PEC walls: an inhomogeneous essential
-   boundary condition ([§10.2](#102-boundary-conditions-in-the-reduced-model)).
+   boundary condition ([§12.2](#122-boundary-conditions-in-the-reduced-model)).
 2. Its load and the functional that reads its output change shape with frequency, through the
-   beam's phase $e^{-jk_bz}$ ([§10.4](#104-frequency-dependence-in-affine-form)).
+   beam's phase $e^{-jk_bz}$ ([§12.4](#124-frequency-dependence-in-affine-form)).
 
 !!! note "What the code implements"
     `fom.reduce(tol)` and `foms.reduce(tol)` reduce the beam column together with the port
@@ -17,11 +17,11 @@ matrices, and it can be reloaded without the mesh. The beam column puts both at 
     that of the full-order sweep, widened by 10 % of its width on each side, and $m$ is the
     smallest number of points with $\epsilon_m \le 10^{-13}$. A reduced model refuses a sweep
     outside that band. `roms.concatenate()` joins the reduced parts through their
-    $\tilde{\mathbf{S}}$ ([§10.7](#107-joining-reduced-segments)) at the frequencies of every
+    $\tilde{\mathbf{S}}_{\mathrm{CSC}}$ ([§12.7](#127-joining-reduced-segments)) at the frequencies of every
     `concat.solve()`: repeated and imported parts with the beam's phase at their position,
     glued parts in one frame.
 
-## 10.1 The Full-Order Beam Column
+## 12.1 The Full-Order Beam Column
 
 The degrees of freedom are split into the free ones (f) and those on the PEC walls (d). For the
 beam current $i$, the beam column of [§9.6](beam.md#96-scattered-field-formulation) solves
@@ -35,7 +35,7 @@ $$
 with $\mathbf{A}(\omega) = \mathbf{K} + j\omega\,\mathbf{C} - \omega^2(\mathbf{M} - j\mathbf{D})$, the load
 $\mathbf{f}^{\,s}(\omega)$ from the port faces and from materials that differ from the reference
 medium, and the wall data $\mathbf{g}(\omega)$, the interpolant of $-\mathbf{E}^{free}$ on the wall
-degrees of freedom. Its outputs ([§9.7](beam.md#97-port-voltages-and-currents-with-the-beam)) are
+degrees of freedom. Its outputs ([§10.2](generalised_matrices.md#102-impedance-matrix)) are
 
 $$
 z_{oc} = \frac{1}{i}\,\mathbf{c}(\omega)^T\mathbf{e}_s, \qquad
@@ -43,7 +43,7 @@ z_{oc} = \frac{1}{i}\,\mathbf{c}(\omega)^T\mathbf{e}_s, \qquad
 \mathbf{h}_Z = j\,\mathbf{c}(\omega)^T\mathbf{X},
 $$
 
-where $\mathbf{c}(\omega) = \sum_k w_k\,e^{jk_bz_k}\,\mathbf{p}_k$ reads the beam voltage at the
+where $\mathbf{c}(\omega) = -\sum_k w_k\,e^{jk_bz_k}\,\mathbf{p}_k$ reads the beam voltage at the
 Gauss points $z_k$ (weights $w_k$) of the beam line, $(p_k)_j = N_{j,z}(x_b, y_b, z_k)$, and
 $\mathbf{q}(\omega)$ holds the coefficients of $(\mathbf{E}^{free} - \mathbf{E}^{inc})_t$ on the port
 faces:
@@ -58,7 +58,7 @@ of $\mathbf{E}^{reg}_t$ on face $p$ at unit phase ([§9.5](beam.md#95-the-beams-
 $\hat{\mathbf{e}}^{free}_p(\omega)$ the coefficients of $\mathbf{E}^{free}_t$ on a face the beam does
 not cross, where $\mathbf{E}^{inc} = 0$.
 
-## 10.2 Boundary Conditions in the Reduced Model
+## 12.2 Boundary Conditions in the Reduced Model
 
 !!! warning "Boundary conditions of the beam column"
     **Port faces** carry natural conditions: $\mathbf{n}\times\mathbf{H}_s$ is prescribed, and it
@@ -94,19 +94,19 @@ Both halves of the rule are needed:
 
 The snapshots of the beam column are therefore its free part $\mathbf{e}_f(\omega_i)$, zero on the
 walls like the port snapshots, and one basis serves both
-([§10.3](#103-snapshots-and-basis)).
+([§12.3](#123-snapshots-and-basis)).
 
 The lift then appears in the reduced load as $-\mathbf{V}^T\mathbf{A}_{fd}(\omega)\,\mathbf{g}(\omega)$,
 and this is the only place where the walls enter. $\mathbf{g}(\omega)$ carries the beam's phase along
 the walls, so it changes shape with frequency. Formed directly at each frequency it needs the
-mesh, and the reduced model would not be portable. [§10.4](#104-frequency-dependence-in-affine-form)
+mesh, and the reduced model would not be portable. [§12.4](#124-frequency-dependence-in-affine-form)
 replaces it by a short expansion with precomputed reduced vectors.
 
 $\mathbf{g} = 0$ on a round wall centred on the beam line, where $\mathbf{E}^{free}$ is normal to the
 wall. Walls perpendicular to the beam (cavity end walls, irises) carry $\mathbf{E}^{free}$
 tangentially, and so do tapers and steps: there $\mathbf{g} \ne 0$.
 
-## 10.3 Snapshots and Basis
+## 12.3 Snapshots and Basis
 
 The beam snapshots are complex (the beam's phase), so their real and imaginary parts enter
 separately, as in [§6](reduction.md). The port columns are fields per unit modal current, the beam
@@ -125,7 +125,7 @@ $\mathbf{V}$, $\mathbf{Q}_L^{-1}$, $\hat{\mathbf{A}}$, $\hat{\mathbf{B}}$, $\hat
 $\hat{\mathbf{D}}$. A reduced vector is written $\hat{\mathbf{u}} = (\mathbf{Q}_L^{-1})^T\mathbf{V}^T\mathbf{u}$
 for any full-order vector $\mathbf{u}$ restricted to the free degrees of freedom.
 
-## 10.4 Frequency Dependence in Affine Form
+## 12.4 Frequency Dependence in Affine Form
 
 A reduced model evaluates its load and outputs without the mesh only if every frequency-dependent
 vector has the **affine form** $\sum_l \alpha_l(\omega)\,\mathbf{u}_l$: known scalar functions
@@ -150,7 +150,7 @@ Three terms are already of this form, exactly:
     its load $j\omega\oint(-\mathbf{n}\times\mathbf{H}^{free})\cdot\mathbf{N}_j\,\mathrm{d}S$ separates in
     the same way.
 
-- **The beam-voltage functional** $\mathbf{c}(\omega) = \sum_k w_k\,e^{jk_bz_k}\,\mathbf{p}_k$, a finite
+- **The beam-voltage functional** $\mathbf{c}(\omega) = -\sum_k w_k\,e^{jk_bz_k}\,\mathbf{p}_k$, a finite
   sum with one term per Gauss point.
 - **The port-face field** of the crossed faces in $\mathbf{q}(\omega)$,
   $-\sum_p e^{-jk_bz_p}\,\hat{\mathbf{e}}^{reg}_p$.
@@ -293,7 +293,7 @@ The reduced model then stores, besides the matrices of [§6](reduction.md):
 
 None of these needs the mesh.
 
-## 10.5 Reduced Solve and Outputs
+## 12.5 Reduced Solve and Outputs
 
 The reduced load is
 
@@ -305,7 +305,7 @@ $$
 
 where $\hat{\mathbf{f}}^{\,s}_{c}$ is the reduced contrast load together with the loads of the
 faces the beam does not cross, and $[\,\cdot\,]_m$ is the interpolant of
-[§10.4](#104-frequency-dependence-in-affine-form). The reduced beam column solves
+[§12.4](#124-frequency-dependence-in-affine-form). The reduced beam column solves
 
 $$
 \bigl(\hat{\mathbf{A}} + j\omega\hat{\mathbf{C}} - \omega^2(\mathbf{I} - j\hat{\mathbf{D}})\bigr)\,\mathbf{y}_b = \hat{\mathbf{b}}(\omega),
@@ -323,8 +323,8 @@ With $\hat{\mathbf{c}}_k = (\mathbf{Q}_L^{-1})^T\mathbf{V}^T\mathbf{p}_k$, the o
 
 $$
 \begin{aligned}
-z_{oc} &= \frac{1}{i}\sum_k w_k\,e^{jk_bz_k}\Bigl(\hat{\mathbf{c}}_k^T\mathbf{y}_b + \mathbf{p}_{k,d}^T\,\mathbf{g}(\omega)\Bigr), \\
-\mathbf{h}_Z &= j\sum_k w_k\,e^{jk_bz_k}\,\hat{\mathbf{c}}_k^T\,\mathbf{Y}, \\
+z_{oc} &= -\frac{1}{i}\sum_k w_k\,e^{jk_bz_k}\Bigl(\hat{\mathbf{c}}_k^T\mathbf{y}_b + \mathbf{p}_{k,d}^T\,\mathbf{g}(\omega)\Bigr), \\
+\mathbf{h}_Z &= -j\sum_k w_k\,e^{jk_bz_k}\,\hat{\mathbf{c}}_k^T\,\mathbf{Y}, \\
 \mathbf{k}_Z &= \frac{1}{i}\Bigl(\hat{\mathbf{B}}^T\mathbf{y}_b + \mathbf{B}_d^T\,\mathbf{g}(\omega) + \mathbf{B}^T\mathbf{q}(\omega)\Bigr),
 \end{aligned}
 $$
@@ -333,10 +333,10 @@ with $\mathbf{Y}$ the reduced port columns of [§6](reduction.md) and the wall a
 the interpolants. $\mathbf{p}_{k,d}^T\mathbf{g}$ is zero unless an element on the beam line touches a
 PEC wall. $\mathbf{B}_d^T\mathbf{g}$ reaches only the wall degrees of freedom on the rims of the port
 faces, whose basis functions extend into the face. $\mathbf{Z} = j\hat{\mathbf{B}}^T\mathbf{Y}$ is that
-of [§6](reduction.md), and $\tilde{\mathbf{S}}$ follows as in
-[§9.8](beam.md#98-generalised-scattering-matrix).
+of [§6](reduction.md). $\tilde{\mathbf{S}}_{\mathrm{CSC}}$, $\tilde{\mathbf{S}}$ and $\tilde{\mathbf{Y}}$
+follow from $\tilde{\mathbf{Z}}$ as in [§11](beam_conversions.md).
 
-## 10.6 Accuracy and Sampling
+## 12.6 Accuracy and Sampling
 
 - **Rank.** The truncation bounds the error of the field in the norm of the snapshots, which the
   large transverse field near the walls dominates. $z_{oc}$ comes from $E_z$ on the beam line, which
@@ -345,15 +345,15 @@ of [§6](reduction.md), and $\tilde{\mathbf{S}}$ follows as in
 - **Sampling.** The beam's phase across a structure of length $L$ repeats every $\Delta f = v_b/L$,
   and the beam column changes with frequency at least that fast. The snapshots need a spacing below
   $v_b/(2L)$, and the basis needs about $2f_{\max}L/v_b$ vectors for the phase alone. Short
-  segments ([§9.9](beam.md#99-concatenation-of-segments)) keep both small.
+  segments ([§10.6](generalised_matrices.md#106-concatenation-of-segments)) keep both small.
 - **Validity.** A reduced model holds for the beam velocity $v_b$ and the beam position
   $(x_b, y_b)$ of its snapshots, and for the interpolation band of its phase integrals.
 
-## 10.7 Joining Reduced Segments
+## 12.7 Joining Reduced Segments
 
-A reduced model gives $\tilde{\mathbf{S}}$ at any frequency of its band, exactly as a full-order model
-does ([§9.8](beam.md#98-generalised-scattering-matrix)). Reduced segments are therefore joined
-through their generalised scattering matrices as in [§9.9](beam.md#99-concatenation-of-segments),
+A reduced model gives $\tilde{\mathbf{S}}_{\mathrm{CSC}}$ at any frequency of its band, exactly as a
+full-order model does ([§10.4](generalised_matrices.md#104-alternative-scattering-matrices)). Reduced segments are therefore
+joined through their CSC-BEAM matrices as in [§10.6](generalised_matrices.md#106-concatenation-of-segments),
 with the beam delay $\mathbf{d}$ of each segment.
 
 ## Symbols

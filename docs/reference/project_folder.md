@@ -16,6 +16,10 @@ material name for its full-order files.
 | `mesh/mesh.pkl`, `mesh/fes.pkl` | mesh and finite-element space |
 | `mesh/mesh_<part>.pkl`, `mesh/fes_<part>.pkl` | per-part mesh of a coupled (netlist) model |
 
+The mesh files are read only by an NGSolve on the same side of version 6.2.2608 as the one
+that wrote them. A project saved with an older NGSolve opens without its mesh; see
+[Open a project saved with an older NGSolve](../how-to/reuse_and_share.md#open-a-project-saved-with-an-older-ngsolve).
+
 ## `fds/`
 
 | Path | Content |
@@ -50,7 +54,7 @@ single part):
 | Path | Content |
 |---|---|
 | `z_tilde/z_tilde_<part>.h5` | $\tilde{Z} = [[Z, k_Z], [h_Z, z_{oc}]]$ with its labels and the beam definition |
-| `s_tilde/s_tilde_<part>.h5` | $\tilde{S} = [[S, k], [h, z_b]]$, the same, with the reference impedance of each port mode and the positions and mode fingerprints of the ports (what a join needs) |
+| `s_csc/s_csc_<part>.h5` | $\tilde{S}_{\mathrm{CSC}} = [[S, k], [h, z_b]]$, the same, with the reference impedance of each port mode and the positions and mode fingerprints of the ports (what a join needs) |
 | `snapshots_beam/snapshots_beam_<part>.h5` | the beam's scattered field per sample |
 | `matrices/beam_<part>.h5` | the beam data that do not depend on frequency: Gauss points, weights and evaluation matrix of each voltage path; the load of each port face. With field snapshots, also the beam's wall lift and loads at the interpolation frequencies, which a reduction needs |
 
@@ -59,14 +63,19 @@ A reduced stage folder holds the same four, for the reduced model:
 | Path | Content |
 |---|---|
 | `matrices/beam_<part>.h5` | the reduced beam column: its loads and outputs at the interpolation frequencies, projected on the reduced basis (no mesh needed to evaluate it) |
-| `z_tilde/`, `s_tilde/` | $\tilde{Z}$ and $\tilde{S}$ of the last reduced sweep |
+| `z_tilde/`, `s_csc/` | $\tilde{Z}$ and $\tilde{S}_{\mathrm{CSC}}$ of the last reduced sweep |
 | `snapshots_beam/snapshots_beam_<part>.h5` | the reduced beam column per sample of that sweep |
 
 The port files (`s/`, `z/`, `snapshots/`) are the same with and without a beam. In a
 chain of repeated or imported parts, each part's beam files sit in `fds/foms/` under the
 part's name, also for a part imported by reference (its beam columns are computed in this
 project). A joined model with a beam (`fds/foms/concat/`, `fds/foms/roms/concat/`) holds
-its $\tilde{S}$ in `s_tilde/s_tilde.h5`.
+its $\tilde{S}_{\mathrm{CSC}}$ in `s_csc/s_csc.h5`. $\tilde{S}$ and $\tilde{Y}$ are not saved:
+they are converted from these files when read. An `s_tilde/` folder, written by earlier
+versions, holds $\tilde{S}_{\mathrm{CSC}}$ and is read as `s_csc/`. A $\tilde{Z}$ or
+$\tilde{S}_{\mathrm{CSC}}$ file without the attribute `beam_voltage_sign`, written by earlier
+versions, holds its beam rows with the voltage $+\int E_z\,e^{jk_b z}\,\mathrm{d}z$; they change sign
+when it is read.
 
 | Stage | Single part | Several parts |
 |---|---|---|

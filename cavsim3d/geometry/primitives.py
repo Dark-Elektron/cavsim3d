@@ -4,7 +4,6 @@
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import numpy as np
-import json
 
 from netgen.occ import Rectangle, X, Y, Z, Cylinder, Axes
 
@@ -186,28 +185,7 @@ class RectangularWaveguide(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        # Export STEP file
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)
 
 class CircularWaveguide(BaseGeometry):
     """Circular waveguide with optional analytical solution.
@@ -320,27 +298,7 @@ class CircularWaveguide(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)
 
 
 class Box(BaseGeometry):
@@ -439,27 +397,7 @@ class Box(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)
 
 
 class Sphere(BaseGeometry):
@@ -518,24 +456,4 @@ class Sphere(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)

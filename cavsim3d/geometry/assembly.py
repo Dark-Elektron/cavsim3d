@@ -24,6 +24,7 @@ from .component_registry import (
     ComponentTag
 )
 import cavsim3d.utils.printing as pr
+from cavsim3d.utils.views import table
 from cavsim3d.utils.names import is_port_name
 
 
@@ -114,7 +115,7 @@ class ComponentEntry:
                 try:
                     bb = geo.geo.bounding_box
                     return (tuple(bb[0]), tuple(bb[1]))
-                except:
+                except Exception:
                     pass
         return ((0, 0, 0), (1, 1, 1))
     
@@ -600,7 +601,7 @@ class Assembly(BaseGeometry):
                 geometry.build()
             except Exception as e:
                 raise ValueError(f"Geometry '{name}' not built and auto-build failed: "
-                                 f"{e}. Call build() first.")
+                                 f"{e}. Call build() first.") from e
 
     # =========================================================================
     # Mesh strategy and layout summary
@@ -663,30 +664,44 @@ class Assembly(BaseGeometry):
 
     def describe_layout(self) -> str:
         """The chain as it will be meshed: axis, parts in order, mesh strategy."""
-        axis = self.main_axis + (" (default)" if self._main_axis_is_default else "")
-        lines = [f"Main axis: {axis}. Parts follow the list order along +{self.main_axis}:"]
+        return pr.render(self._layout_message(None))
+
+    def _layout_rows(self) -> List[pr.Item]:
+        """The parts in list order, each with its place along the main axis."""
         idx = self._AXIS_IDX[self.main_axis]
         try:
             self.compute_layout()
         except Exception:
             pass
+        rows = []
+        placed = True                        # an imported project has no length here
         for i, key in enumerate(self._component_order, 1):
             e = self._components[key]
             n = int(e.metadata.get('n', 1))
-            extra = (f" x{n}" if n > 1 else "") + (" (flipped)" if e.metadata.get('flip') else "")
+            extra = (f" ×{n}" if n > 1 else "") + (", flipped" if e.metadata.get('flip') else "")
             if _is_netlist_ref(e.geometry):
-                where = "imported project"
+                where, placed = "imported project", False
+            elif not placed:
+                where = "after it"
             else:
                 lo = e.original_bounds[0][idx] + e.transform.translation[idx]
                 hi = e.original_bounds[1][idx] + e.transform.translation[idx]
-                where = f"{self.main_axis.lower()} = [{lo:.4g}, {hi:.4g}] m"
-            lines.append(f"  {i}. {key}{extra}: {where}")
+                where = f"{self.main_axis.lower()} from {lo:.4g} to {hi:.4g} m"
+            rows.append(pr.Item(f"{i}. {key}{extra}", aside=where))
+        return rows
+
+    def _layout_context(self) -> Tuple[str, str]:
+        default = " (default)" if self._main_axis_is_default else ""
+        return (f"Main axis: {self.main_axis}{default}",
+                f"Mesh strategy: {self.resolved_mesh_strategy()[0]}")
+
+    def _layout_message(self, level) -> pr.Message:
         strategy, why = self.resolved_mesh_strategy()
-        explain = {'glued': "one conformal mesh of all parts",
-                   'coupled': "each unique part meshed and solved on its own, "
-                              "joined through port modes"}[strategy]
-        lines.append(f"Mesh strategy: {strategy} ({explain}; {why})")
-        return "\n".join(lines)
+        explain = {'glued': "One conformal mesh of all parts",
+                   'coupled': "Each unique part is meshed and solved on its own, and joined "
+                              "through its port modes"}[strategy]
+        return pr.Message(level, "Layout of the chain", self._layout_context(),
+                          self._layout_rows(), note=f"{explain} ({why}).")
 
     def remove(self, ref: str) -> 'Assembly':
         """Remove a component by key or base name (removes all instances if base name)."""
@@ -1075,7 +1090,9 @@ class Assembly(BaseGeometry):
         solved one by one and joined through their port modes); returns None.
         """
         if not getattr(self, '_replaying', False):
-            print(self.describe_layout())
+            layout = self._layout_message('info')
+            pr.notice(layout.headline, context=layout.context, items=layout.items,
+                      note=layout.note)
         strategy, _ = self.resolved_mesh_strategy()
         if strategy == 'coupled':
             seen = set()
@@ -1084,6 +1101,7 @@ class Assembly(BaseGeometry):
                 if _is_netlist_ref(part) or id(part) in seen:
                     continue
                 seen.add(id(part))
+                part._mesh_subject = entry.base_name
                 if maxh is not None or getattr(part, 'mesh', None) is None:
                     part.generate_mesh(maxh=maxh, curve_order=curve_order,
                                        curvaturesafety=curvaturesafety)
@@ -1226,9 +1244,8 @@ class Assembly(BaseGeometry):
             self._domain_materials[best_key].append(mat_name)
 
         # Print domain material mapping
-        print("\nAssembly domain-material mapping:")
         for key, mats in self._domain_materials.items():
-            print(f"  {key}: {mats}")
+            pr.info(f"materials of {key}: {', '.join(mats)}")
 
         # Store component-level info
         for lo, hi, key in component_ranges:
@@ -1289,7 +1306,6 @@ class Assembly(BaseGeometry):
             # Usually a gap should be < 10% of component size for snapping.
             comp_size = max(from_entry.size[axis_idx], to_entry.size[axis_idx])
             if abs(gap) > comp_size * 0.5:
-                # print(f"SNAP REJECTED: Gap too large ({gap:.3e}) for {to_key}")
                 continue
             
             # Snap them if they are reasonably close
@@ -1298,28 +1314,6 @@ class Assembly(BaseGeometry):
                 trans[axis_idx] -= gap
                 to_entry.transform.translation = tuple(trans)
                 self._layout_computed = True
-    
-    def _name_solids_by_position(self, solids: list) -> None:
-        """Fallback: name solids by their position along main axis."""
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        
-        def get_solid_position(solid):
-            bb = solid.bounding_box
-            return (bb[0][axis_idx] + bb[1][axis_idx]) / 2
-        
-        solids_sorted = sorted(solids, key=get_solid_position)
-        
-        for i, solid in enumerate(solids_sorted):
-            name = f"cell_{i + 1}"
-            solid.mat(name)
-            bb = solid.bounding_box
-            self._solid_info[name] = {
-                'material': name,
-                'base_name': name,
-                'position': get_solid_position(solid),
-                'bounds': (tuple(bb[0]), tuple(bb[1])),
-                'is_identical': False
-            }
     
     def _setup_boundaries(self) -> None:
         """
@@ -1354,13 +1348,14 @@ class Assembly(BaseGeometry):
                     center = tuple((fbb[0][j] + fbb[1][j]) / 2 for j in range(3))
                     port_faces.append((center, face))
         except Exception as e:
-            print(f"Warning: Error identifying faces: {e}")
+            pr.warning("The ports of the parts cannot be found", exc=e,
+                       note="The assembly has no ports.")
             self.bc = 'default'
             self._bc_explicitly_set = True
             return
 
         if not port_faces:
-            print("Warning: No port faces found")
+            pr.warning("The parts have no ports, so the assembly has none")
             self.bc = 'default'
             self._bc_explicitly_set = True
             return
@@ -1423,10 +1418,8 @@ class Assembly(BaseGeometry):
         n_external = sum(1 for p in self._port_info.values() if p['type'] == 'external')
         n_interface = sum(1 for p in self._port_info.values() if p['type'] == 'interface')
         
-        print("Port naming complete:")
-        print(f"  Total ports: {len(self._port_info)}")
-        print(f"  External ports: {n_external}")
-        print(f"  Interface ports: {n_interface}")
+        pr.info(f"{pr.plural(len(self._port_info), 'port')}: {n_external} external, "
+                f"{n_interface} between parts")
         
         self.bc = 'default'
         self._bc_explicitly_set = True
@@ -1559,7 +1552,7 @@ class Assembly(BaseGeometry):
                 try:
                     bb = shape.bounding_box
                     center = tuple((bb[0][i] + bb[1][i]) / 2 for i in range(3))
-                except:
+                except Exception:
                     center = (0, 0, 0)
             
             if abs(rz) > 1e-12:
@@ -1600,74 +1593,20 @@ class Assembly(BaseGeometry):
     def print_port_info(self) -> None:
         """Print detailed port information."""
         if not self._port_info:
-            print("No port information available. Call build() first.")
+            pr.notice("The assembly has no ports yet: they are found when it is built",
+                      hint="Run `proj.geometry.build()` or `proj.generate_mesh()`.")
             return
-        
-        print("\n" + "=" * 70)
-        print("ASSEMBLY PORT MAP")
-        print("=" * 70)
-        print(f"Main axis: {self.main_axis}")
-        print(f"Total ports: {len(self._port_info)}")
-        print("-" * 70)
-        
-        for port_name in sorted(self._port_info.keys(), 
-                                key=lambda x: int(x.replace('port', ''))):
-            info = self._port_info[port_name]
-            port_type = info['type'].upper()
-            pos = info['position']
-            n_faces = info['num_faces']
-            
-            type_marker = "◀▶" if info['type'] == 'external' else "◀┃▶"
-            
-            components = info.get('connected_components', [])
-            comp_str = ", ".join(f"{k}.{p}" for k, p in components) if components else "?"
-            
-            pr.echo(f"  {port_name:8s} │ {self.main_axis}={pos:+.6f} │ "
-                  f"{port_type:10s} │ {n_faces} face(s) {type_marker}")
-            pr.echo(f"           │ Components: {comp_str}")
-        
-        print("=" * 70)
-        
-        # Visual schematic
-        self._print_schematic()
-    
-    def _print_schematic(self) -> None:
-        """Print a visual schematic of the assembly."""
-        ports_sorted = sorted(
-            self._port_info.items(), 
-            key=lambda x: x[1]['position']
-        )
-        
-        print(f"\nSchematic (along {self.main_axis}):\n")
-        
-        # Build port line
-        port_parts = []
-        for port_name, info in ports_sorted:
-            if info['type'] == 'external':
-                port_parts.append(f"║{port_name}║")
-            else:
-                port_parts.append(f"┃{port_name}┃")
-        
-        # Build component line
-        comp_parts = []
-        for key in self._component_order:
-            entry = self._components[key]
-            if entry.base_name != key:
-                # Show base name for duplicates
-                comp_parts.append(f"[{key}]")
-            else:
-                comp_parts.append(f"[{key}]")
-        
-        pr.echo("  Ports:      " + " ─── ".join(port_parts))
-        pr.echo("  Components: " + " ─── ".join(comp_parts))
-        
-        # Show identical component groups
-        identical = self.get_identical_components()
-        if identical:
-            print("\n  Identical components (compute once, reuse):")
-            for base_name, keys in identical.items():
-                print(f"    {base_name}: {', '.join(keys)}")
-        print()
+        rows = []
+        for name in sorted(self._port_info, key=lambda x: int(x.replace('port', ''))):
+            info = self._port_info[name]
+            parts = info.get('connected_components', [])
+            rows.append((name, f"{info['position']:.6g}", info['type'],
+                         ', '.join(f"{k}.{p}" for k, p in parts) or '-'))
+        same = [f"{base}: {', '.join(keys)}"
+                for base, keys in self.get_identical_components().items()]
+        table('Ports of the assembly', (f"main axis {self.main_axis}",),
+              ('port', f'{self.main_axis.lower()} [m]', 'type', 'port of'), rows,
+              ["the same part, solved once: " + ' · '.join(same)] if same else ())
 
     # =========================================================================
     # Visualization
@@ -1683,7 +1622,7 @@ class Assembly(BaseGeometry):
         self.compute_layout()
         
         if not self._components:
-            print("Assembly is empty")
+            pr.notice("The assembly has no parts yet", hint="Run `proj.import_geometry(...)`.")
             return
         
         shapes = []
@@ -1698,7 +1637,7 @@ class Assembly(BaseGeometry):
                 try:
                     for face in transformed.faces:
                         face.col = colors[i]
-                except:
+                except Exception:
                     pass
             
             shapes.append(transformed)
@@ -1710,29 +1649,7 @@ class Assembly(BaseGeometry):
         
         Draw(display_geo, **kwargs)
         
-        # Summary
-        print(f"\nAssembly: {len(self._components)} components")
-        print("-" * 60)
-        for i, key in enumerate(self._component_order):
-            entry = self._components[key]
-            pos = entry.transform.translation
-            geo_type = type(entry.geometry).__name__
-            size = entry.size
-            
-            base_info = f" (={entry.base_name})" if entry.base_name != key else ""
-            sub = " [sub-assembly]" if entry.is_assembly else ""
-            cached = " [CACHED]" if entry.geometry.has_cached_solution() else ""
-            
-            print(f"  [{i}] {key}{base_info}: {geo_type}{sub}{cached}")
-            print(f"      Position: ({pos[0]:.4f}, {pos[1]:.4f}, {pos[2]:.4f})")
-            print(f"      Size:     ({size[0]:.4f}, {size[1]:.4f}, {size[2]:.4f})")
-        
-        # Show identical groups
-        identical = self.get_identical_components()
-        if identical:
-            print("\nIdentical components:")
-            for base_name, keys in identical.items():
-                print(f"  {base_name}: {len(keys)} instances -> compute once")
+        pr.show(self._view_message())
 
     def build_chain_geometry(self):
         """Geometry of the full chain, repeats expanded -- for INSPECTION.
@@ -1879,52 +1796,30 @@ class Assembly(BaseGeometry):
             'bounds': self.get_assembly_bounds() if self._components else None,
         }
     
+    def _view_message(self) -> pr.Message:
+        rows = self._layout_rows()
+        for item, key in zip(rows, self._component_order):
+            entry = self._components[key]
+            size = entry.size
+            item.aside = ' · '.join(t for t in (
+                type(entry.geometry).__name__, item.aside,
+                ' × '.join(f"{s * 1e3:.4g}" for s in size) + ' mm' if size is not None
+                and not _is_netlist_ref(entry.geometry) else '') if t)
+        if self._port_info:
+            inner = self.get_interface_ports()
+            rows.append(pr.Item('ports', aside=', '.join(self.get_external_ports())
+                                + (f" · between parts: {', '.join(inner)}" if inner else '')))
+        if self.mesh is not None:
+            rows.append(pr.Item('mesh', aside=f"{self.mesh.ne:,} elements"))
+        rows.append(pr.Item(''))
+        rows += [pr.Item(label, note='  '.join(f'`{n}`' for n in names))
+                 for label, names in self._MEMBERS.items()]
+        return pr.Message(None, 'Assembly', self._layout_context(), rows)
+
     def print_info(self) -> None:
         """Print detailed assembly information."""
-        info = self.summary()
-        
-        print("\n" + "=" * 70)
-        print("ASSEMBLY INFORMATION")
-        print("=" * 70)
-        print(f"Total components:       {info['n_components']}")
-        print(f"Unique geometries:      {info['n_unique_geometries']}")
-        print(f"Identical groups:       {info['n_identical_groups']}")
-        print(f"Main axis:              {info['main_axis']}")
-        print(f"Built:                  {info['is_built']}")
-        print(f"Has mesh:               {info['has_mesh']}")
-        
-        print("\nPorts:")
-        print(f"  Total:                {info['n_ports']}")
-        print(f"  External:             {info['n_external_ports']}")
-        print(f"  Interfaces:           {info['n_interface_ports']}")
-        
-        if info['bounds']:
-            pmin, pmax = info['bounds']
-            print("\nBounding Box:")
-            print(f"  Min: ({pmin[0]:.4f}, {pmin[1]:.4f}, {pmin[2]:.4f})")
-            print(f"  Max: ({pmax[0]:.4f}, {pmax[1]:.4f}, {pmax[2]:.4f})")
-        
-        print("\nComponents:")
-        for i, key in enumerate(self._component_order):
-            entry = self._components[key]
-            geo_type = type(entry.geometry).__name__
-            pos = entry.transform.translation
-            
-            base_info = f" (base: {entry.base_name})" if entry.base_name != key else ""
-            
-            print(f"  [{i}] {key}{base_info}: {geo_type}")
-            print(f"       Position: ({pos[0]:.4f}, {pos[1]:.4f}, {pos[2]:.4f})")
-        
-        # Identical component groups
-        if info['identical_groups']:
-            print("\nIdentical Component Groups (solver optimization):")
-            for base_name, keys in info['identical_groups'].items():
-                print(f"  '{base_name}': {len(keys)} instances")
-                print(f"    Keys: {', '.join(keys)}")
-                print(f"    -> Compute once, reuse {len(keys)-1} times")
-        
-        print("=" * 70)
-        
+        pr.show(self._view_message())
+
         # Print port map if built
         if self._is_built and self._port_info:
             self.print_port_info()
@@ -2029,11 +1924,7 @@ class Assembly(BaseGeometry):
         comp_dir.mkdir(parents=True, exist_ok=True)
 
         # Also export the whole assembly as a STEP file for external tools
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'assembly.step'))
-            except Exception:
-                pass
+        self._write_step(geo_dir / 'assembly.step')
 
         # Build history with rewritten sub-component paths
         history_for_save = []
@@ -2088,17 +1979,13 @@ class Assembly(BaseGeometry):
 
                     elif not isinstance(geo_obj, Assembly) and not _is_netlist_ref(geo_obj):
                         # Primitive — export as STEP
-                        if geo_obj.geo is not None:
-                            try:
-                                step_name = f'{comp_key}.step'
-                                geo_obj.geo.WriteStep(str(comp_dir / step_name))
-                                component_sources[comp_key] = {
-                                    'source_link': None,
-                                    'source_hash': None,
-                                    'source_filename': f'components/{step_name}',
-                                }
-                            except Exception:
-                                pass
+                        step_name = f'{comp_key}.step'
+                        if geo_obj._write_step(comp_dir / step_name):
+                            component_sources[comp_key] = {
+                                'source_link': None,
+                                'source_hash': None,
+                                'source_filename': f'components/{step_name}',
+                            }
 
             history_for_save.append(e)
 

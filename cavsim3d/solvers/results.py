@@ -29,7 +29,6 @@ from __future__ import annotations
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import json
 import shutil
-import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -45,6 +44,11 @@ from cavsim3d.rom.structures import ReducedStructure
 from cavsim3d.solvers.concatenation import ConcatenatedSystem
 from cavsim3d.solvers.beam import BeamResultMixin
 from cavsim3d.solvers import beam as _beam
+import cavsim3d.utils.printing as pr
+from cavsim3d.utils import progress as live
+from cavsim3d.utils.printing import Item, plural
+from cavsim3d.utils.views import (BEAM_PLOT, BEAM_READ, SOLVE, PipelineObject, modes_text,
+                                  subject_of, sweep_text, typed_of)
 
 
 def _safe_filename(name: str) -> str:
@@ -138,7 +142,7 @@ def _load_beam_files(path: Path, tag: str) -> Optional[Dict]:
 # FOMResult
 # =============================================================================
 
-class FOMResult(PlotMixin, BeamResultMixin):
+class FOMResult(PlotMixin, BeamResultMixin, PipelineObject):
     """
     Wrapper around a single solved FOM (one domain or a global coupled result).
 
@@ -254,8 +258,9 @@ class FOMResult(PlotMixin, BeamResultMixin):
         from cavsim3d.utils.names import region_pattern
         from cavsim3d.solvers.beam import BeamSetup, axis_index, free_field_profile
         fds = self._solver_ref
-        if fds is None or not self.has_beam:
-            raise RuntimeError("No beam results here: define a beam and solve.")
+        self._beam_data()                 # says so when there is no beam
+        if fds is None:
+            raise RuntimeError("This result has no solver to read the field from.")
         label = self._beam_label(beam, sources=True)
         setup = BeamSetup.from_dict(self._beam_data().get('setup'))
         j = [f"b({i + 1})" for i in range(len(setup.sources))].index(label)
@@ -292,7 +297,9 @@ class FOMResult(PlotMixin, BeamResultMixin):
         tag = _safe_filename(self.domain) if self.domain else "global"
         path = Path(root) / "fds" / sub / "snapshots_beam" / f"snapshots_beam_{tag}.h5"
         if not path.exists():
-            raise RuntimeError("The beam field was not stored (solve with store_snapshots=True).")
+            raise RuntimeError(pr.error_text(
+                "The field of the beam was not stored", context=self._subject(),
+                hint=f"Solve again: `{typed_of(fds)}.solve(..., store_snapshots=True)`."))
         with h5py.File(path, "r") as f:
             return H5Serializer.load_dataset(f["field_snapshots"])
 
@@ -315,10 +322,7 @@ class FOMResult(PlotMixin, BeamResultMixin):
             If no ROM has been computed yet.
         """
         if self._rom_cache is None:
-            raise RuntimeError(
-                "No reduced-order model available. "
-                "Call fom.reduce() first to compute the ROM."
-            )
+            raise self._need("No reduced model yet", f"{self._typed()}.reduce(tol=1e-6)")
         return self._rom_cache
     
     # ------------------------------------------------------------------
@@ -347,7 +351,7 @@ class FOMResult(PlotMixin, BeamResultMixin):
         if self._solver_ref is not None:
             self._solver_ref.print_log()
         else:
-            print("No solver reference available.")
+            pr.warning("There is no log: this result has no solver")
 
     def clear_rom(self) -> None:
         """Clear the cached ROM and delete its saved data from the project folder."""
@@ -361,7 +365,7 @@ class FOMResult(PlotMixin, BeamResultMixin):
             ]
             for p in paths_to_delete:
                 if p.exists():
-                    print(f"  Deleting stale ROM data at {p}")
+                    pr.info(f"the reduced model of the earlier results is deleted: {p}")
                     shutil.rmtree(p)
 
     # ------------------------------------------------------------------
@@ -399,6 +403,7 @@ class FOMResult(PlotMixin, BeamResultMixin):
     # Explicit reduce / concatenate
     # ------------------------------------------------------------------
 
+    @pr.chainable
     def reduce(self, tol: float = 1e-6, max_rank: Optional[int] = None):
         """
         Reduce this FOM via POD model-order reduction.
@@ -433,10 +438,10 @@ class FOMResult(PlotMixin, BeamResultMixin):
             try:
                 mor.save(Path(pp) / "fds" / "fom" / "rom")
             except Exception as e:
-                warnings.warn(f"Could not save ROM to project: {e}",
-                              UserWarning, stacklevel=2)
+                pr.warning("Could not save the reduced model", context=self._subject(), exc=e)
         return mor
 
+    @pr.chainable
     def concatenate(self):
         """
         Concatenate this FOM with other domains.
@@ -444,12 +449,10 @@ class FOMResult(PlotMixin, BeamResultMixin):
         Not available for single-solid systems — raises a warning.
         For multi-solid concatenation, use ``fds.foms.concatenate()`` instead.
         """
-        warnings.warn(
-            "concatenate() is not available on a single FOMResult. "
-            "Concatenation requires multiple solids — use fds.foms.concatenate() instead.",
-            UserWarning,
-            stacklevel=2,
-        )
+        pr.warning("There is nothing to concatenate: this is the result of one domain",
+                   context=self._subject(),
+                   hint=f"A model of several parts is joined with "
+                        f"`{typed_of(self._solver_ref)}.foms.reduce(tol=1e-6).concatenate()`.")
         return None
 
     # ------------------------------------------------------------------
@@ -528,7 +531,7 @@ class FOMResult(PlotMixin, BeamResultMixin):
             domain = self.domain if self.domain != 'global' else None
             self._solver_ref.save_eigenmodes(domain=domain, **kwargs)
         except (ValueError, Exception) as e:
-            print(f"Warning: Could not auto-save eigenmodes: {e}")
+            pr.warning("Could not save the eigenmodes", context=self._subject(), exc=e)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -618,7 +621,8 @@ class FOMResult(PlotMixin, BeamResultMixin):
             try:
                 self._solver_ref.save_eigenmodes(path=eig_path, domain=self.domain)
             except Exception as e:
-                print(f"Note: Could not save FOM eigenmodes for {self.domain}: {e}")
+                pr.warning("Could not save the eigenmodes", context=(self._subject(), self.domain),
+                           exc=e)
 
         # 5. Save metadata
         metadata = {
@@ -741,6 +745,53 @@ class FOMResult(PlotMixin, BeamResultMixin):
         )
         return res
 
+    def _typed(self) -> str:
+        named = getattr(self, '_typed_as', None)     # the result of a part of an assembly
+        if named:
+            return named
+        typed = typed_of(self._solver_ref)
+        domains = list(getattr(self._solver_ref, 'domains', None) or [])
+        if self.domain == 'global' or self.domain not in domains or len(domains) == 1:
+            return f'{typed}.fom'
+        return f'{typed}.foms[{domains.index(self.domain)}]'
+
+    def _subject(self) -> str:
+        return subject_of(self._solver_ref)
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        beam = self.has_beam
+        solver = self._solver_ref is not None
+        return {
+            'read': ('Z_dict', 'S_dict', 'frequencies') + (BEAM_READ if beam else ()),
+            'plot': ('plot_s()', 'plot_z()')
+            + (('plot_eigenvalues()',) if solver else ())
+            + (('plot_residual()',) if self._iterative else ()) + (BEAM_PLOT if beam else ()),
+            'modes': ('get_resonant_frequencies()', 'get_figures_of_merit()', 'get_rq()')
+            if solver else (),
+            'next': (('rom',) if self._rom_cache is not None else ())
+            + (('reduce()',) if solver else ())}
+
+    @property
+    def _iterative(self) -> bool:
+        return bool(self._residual_data) and np.any(self._residual_data.get('iterations', 0))
+
+    def _view_message(self) -> pr.Message:
+        K, rom = self.K, self._rom_cache
+        items = [Item('results', aside=sweep_text(self.frequencies)
+                      if self.frequencies is not None else 'none'),
+                 Item('ports', aside=', '.join(map(str, self.ports)))]
+        if self._Z_matrix is not None:
+            items.append(Item('port modes', aside=str(self._Z_matrix.shape[1])))
+        if K is not None:
+            items.append(Item('unknowns', aside=f'{K.shape[0]:,}'))
+        if self.has_beam:
+            items.append(Item('beam', aside=', '.join(self.beam_names.values())))
+        items.append(Item('reduced', aside='not yet' if rom is None else
+                          f"{plural(rom.total_reduced_dofs, 'unknown')}"
+                          if hasattr(rom, 'total_reduced_dofs') else 'yes'))
+        return self._view('Full-order results', () if self.domain == 'global'
+                          else (self.domain,), items)
+
     def __repr__(self) -> str:
         n_freq = len(self.frequencies) if self.frequencies is not None else 0
         return (f"FOMResult(domain='{self.domain}', "
@@ -751,7 +802,7 @@ class FOMResult(PlotMixin, BeamResultMixin):
 # FOMCollection
 # =============================================================================
 
-class FOMCollection(PlotMixin):
+class FOMCollection(PlotMixin, PipelineObject):
     """
     Ordered collection of per-domain :class:`FOMResult` objects.
 
@@ -889,8 +940,6 @@ class FOMCollection(PlotMixin):
                 ax[0].set_title(title)
             else:
                 ax.set_title(title)
-        # if show:
-        #     plt.show()
         return fig, ax
 
     # ------------------------------------------------------------------
@@ -912,10 +961,7 @@ class FOMCollection(PlotMixin):
             If no ROMs have been computed yet.
         """
         if self._roms_cache is None:
-            raise RuntimeError(
-                "No reduced-order models available. "
-                "Call foms.reduce() first to compute the ROMs."
-            )
+            raise self._need("No reduced models yet", f"{self._typed()}.reduce(tol=1e-6)")
         return self._roms_cache
 
     @property
@@ -936,10 +982,11 @@ class FOMCollection(PlotMixin):
             # a join through the parts' S~_CSC (beam) is rebuilt from their files
             self.concatenate()
         if self._concat_cache is None:
-            raise RuntimeError(
-                "No concatenated system available. "
-                "Call foms.concatenate() first."
-            )
+            raise self._need(
+                "No joined model yet", f"{self._typed()}.reduce(tol=1e-6).concatenate()",
+                note=f"Its results are then in `{self._typed()}.roms.concat`. "
+                     f"`{self._typed()}.concatenate()` joins the full-order matrices, "
+                     f"which is for small models.")
         return self._concat_cache
 
     def _saved_scattering_join(self) -> bool:
@@ -980,7 +1027,7 @@ class FOMCollection(PlotMixin):
         if self._fds_ref is not None:
             self._fds_ref.print_log()
         else:
-            print("No solver reference available.")
+            pr.warning("There is no log: these results have no solver")
 
     def clear_roms(self) -> None:
         """Clear the cached ROMCollection and delete its saved data from the project folder."""
@@ -996,7 +1043,7 @@ class FOMCollection(PlotMixin):
             ]
             for p in paths_to_delete:
                 if p.exists():
-                    print(f"  Deleting stale ROM/Concat data at {p}")
+                    pr.info(f"the reduced models of the earlier results are deleted: {p}")
                     shutil.rmtree(p)
 
     # ------------------------------------------------------------------
@@ -1022,6 +1069,7 @@ class FOMCollection(PlotMixin):
     # Reduce and Concatenate
     # ------------------------------------------------------------------
 
+    @pr.chainable
     def reduce(self, tol: float = 1e-6, max_rank: Optional[int] = None) -> 'ROMCollection':
         """
         Reduce all domains via POD. Returns a new ROMCollection each call.
@@ -1056,10 +1104,11 @@ class FOMCollection(PlotMixin):
                 roms_path = Path(self._fds_ref._project_path) / "fds" / "foms" / "roms"
                 self._roms_cache.save(roms_path)
             except Exception as e:
-                warnings.warn(f"Could not save ROM hierarchy: {e}", UserWarning, stacklevel=2)
+                pr.warning("Could not save the reduced models", context=self._subject(), exc=e)
         
         return self._roms_cache
 
+    @pr.chainable
     def concatenate(self):
         """
         Concatenate per-domain FOMs via Kirchhoff coupling (W=I).
@@ -1088,13 +1137,10 @@ class FOMCollection(PlotMixin):
 
         # Warn about matrix size
         total_ndof = sum(fds._fes[d].ndof for d in fds.domains if d in fds._fes)
-        warnings.warn(
-            f"FOM-level concatenation creates dense matrices from full-order systems "
-            f"(total DOFs: {total_ndof}). This may consume significant memory. "
-            f"For large problems, consider fds.foms.reduce().concatenate() instead.",
-            UserWarning,
-            stacklevel=2,
-        )
+        pr.warning(
+            f"Joining full-order models makes dense matrices of {total_ndof:,} unknowns",
+            context=self._subject(), note="They may need a lot of memory.",
+            hint=f"`{self._typed()}.reduce(tol=1e-6).concatenate()` joins the reduced models.")
 
         structures = []
         for domain in fds.domains:
@@ -1197,7 +1243,7 @@ class FOMCollection(PlotMixin):
         """Join the parts through their generalised scattering matrices.
 
         With a beam, every part's S~_CSC (port modes and beams) is joined at
-        the cuts (CSC-BEAM, docs/theory/beam.md §9.10): the joined S, Z and S~_CSC at
+        the cuts (CSC-BEAM, docs/theory/generalised_matrices.md §10.6): the joined S, Z and S~_CSC at
         the full-order frequencies, without any full-order matrices.  Other
         frequencies need reduced models of the parts (not available with a
         beam yet).
@@ -1242,10 +1288,9 @@ class FOMCollection(PlotMixin):
         concat._beam = beam
         concat._scattering_join = True
         concat._invalidate_cache()
-        import cavsim3d.utils.printing as _pr
-        _pr.milestone(f"Joined {len(fds.domains)} parts through their generalised "
-                      f"scattering matrices (beam): {n} external port mode(s), "
-                      f"{len(freqs)} frequencies (those of the full-order solve).")
+        live.line('Joining', self._subject(), plural(len(fds.domains), 'part'),
+                  modes_text(n), f"{sweep_text(freqs)} (those of the full-order solve)",
+                  "with the beam")
         self._concat_cache = concat
         if getattr(fds, '_project_path', None):
             concat.save(Path(fds._project_path) / "fds" / "foms" / "concat")
@@ -1338,7 +1383,7 @@ class FOMCollection(PlotMixin):
             try:
                 self._fds_ref.save_eigenmodes(eig_path)
             except Exception as e:
-                warnings.warn(f"Could not save FOMCollection eigenmodes to {eig_path}: {e}")
+                pr.warning("Could not save the eigenmodes", context=str(eig_path), exc=e)
 
         # 6. Save cached concatenation if available
         if self._concat_cache is not None:
@@ -1476,6 +1521,32 @@ class FOMCollection(PlotMixin):
             
         return cls(fom_list, _fds_ref=_fds_ref)
 
+    def _typed(self) -> str:
+        return f'{typed_of(self._fds_ref)}.foms'
+
+    def _subject(self) -> str:
+        return subject_of(self._fds_ref)
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        return {'one domain': tuple(f'[{i}]' for i in range(min(len(self), 3)))
+                + (('...',) if len(self) > 3 else ()),
+                'plot': ('plot_s()', 'plot_z()', 'plot_eigenvalues()'),
+                'next': (('roms',) if self._roms_cache is not None else ())
+                + (('concat',) if self._concat_cache is not None else ())
+                + ('reduce()', 'concatenate()')}
+
+    def _view_message(self) -> pr.Message:
+        items = []
+        for fom in self._foms:
+            K = fom.K
+            items.append(Item(fom.domain, aside=' · '.join(t for t in (
+                plural(len(fom.ports), 'port'),
+                modes_text(fom._Z_matrix.shape[1]) if fom._Z_matrix is not None else '',
+                f'{K.shape[0]:,} unknowns' if K is not None else '',
+                'with the beam' if fom.has_beam else '') if t)))
+        return self._view('Full-order results of each domain', (
+            sweep_text(self.frequencies) if self.frequencies is not None else '',), items)
+
     def __repr__(self) -> str:
         return (f"FOMCollection([{', '.join(f.domain for f in self._foms)}])")
 
@@ -1507,14 +1578,14 @@ class FOMCollection(PlotMixin):
         try:
             self._fds_ref.save_eigenmodes(domain=None, **kwargs)
         except (ValueError, Exception) as e:
-            print(f"Warning: Could not auto-save eigenmodes for collection: {e}")
+            pr.warning("Could not save the eigenmodes", context=self._subject(), exc=e)
 
 
 # =============================================================================
 # ROMCollection
 # =============================================================================
 
-class ROMCollection(PlotMixin):
+class ROMCollection(PlotMixin, PipelineObject):
     """
     Collection of per-domain reduced-order models.
 
@@ -1663,10 +1734,7 @@ class ROMCollection(PlotMixin):
             If no concatenated system has been computed yet.
         """
         if not hasattr(self, '_concat_cache') or self._concat_cache is None:
-            raise RuntimeError(
-                "No concatenated system available. "
-                "Call roms.concatenate() first."
-            )
+            raise self._need("No joined model yet", f"{self._typed()}.concatenate()")
         return self._concat_cache
 
     # ------------------------------------------------------------------
@@ -1678,14 +1746,14 @@ class ROMCollection(PlotMixin):
         if self._mor_ref is not None:
             self._mor_ref.print_log()
         else:
-            print("No MOR reference available.")
+            pr.warning("There is no log: this collection has no reduced model")
 
     def print_reduce_log(self) -> None:
         """Print the log file from the last reduce() call, if it exists."""
         if self._mor_ref is not None:
             self._mor_ref.print_reduce_log()
         else:
-            print("No MOR reference available.")
+            pr.warning("There is no log: this collection has no reduced model")
 
     def solve(self, fmin: float = None, fmax: float = None, nsamples: int = None,
               config: Optional[Dict] = None, **kwargs) -> Dict:
@@ -1709,7 +1777,8 @@ class ROMCollection(PlotMixin):
                 if ref is not None:
                     ref.save_timing()
             except Exception as e:
-                warnings.warn(f"Could not save ROM results: {e}", UserWarning, stacklevel=2)
+                pr.warning("Could not save the results of the reduced models",
+                           context=self._subject(), exc=e)
         
         return result
 
@@ -1717,6 +1786,7 @@ class ROMCollection(PlotMixin):
     # Concatenate
     # ------------------------------------------------------------------
 
+    @pr.chainable
     def concatenate(self):
         """
         Concatenate all per-domain ROMs via Kirchhoff coupling.
@@ -1740,7 +1810,7 @@ class ROMCollection(PlotMixin):
                 roms_path = Path(self._fds_ref._project_path) / "fds" / "foms" / "roms"
                 self.save(roms_path)
             except Exception as e:
-                warnings.warn(f"Could not save concat: {e}", UserWarning, stacklevel=2)
+                pr.warning("Could not save the joined model", context=self._subject(), exc=e)
         
         return res
 
@@ -1751,7 +1821,7 @@ class ROMCollection(PlotMixin):
 
     def get_eigenvalues(self, domain: str = None, **kwargs):
         """Compute eigenvalues from per-domain A_r matrices."""
-        return self._mor_ref.get_eigenvalues(domain=domain, **kwargs)
+        return self._mor_ref._eigenvalues(domain=domain, **kwargs)
 
     def get_resonant_frequencies(self, **kwargs):
         return self._mor_ref.get_resonant_frequencies(**kwargs)
@@ -1767,6 +1837,26 @@ class ROMCollection(PlotMixin):
 
     def get_cell_coupling(self, first: int, last: int, **kwargs):
         return self._mor_ref.get_cell_coupling(first, last, **kwargs)
+
+    def _typed(self) -> str:
+        return f'{typed_of(self._fds_ref)}.foms.roms'
+
+    def _subject(self) -> str:
+        return subject_of(self._fds_ref)
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        solved = self.frequencies is not None and len(self.frequencies)
+        return {'read': (('Z_dict', 'S_dict') if solved else ())
+                + ('get_resonant_frequencies()', 'get_figures_of_merit()'),
+                'plot': ('plot_s()', 'plot_z()') if solved else (),
+                'next': (('concat',) if self._concat_cache is not None else ())
+                + ('solve()', 'concatenate()')}
+
+    def _view_message(self) -> pr.Message:
+        solved = self.frequencies is not None and len(self.frequencies)
+        return self._view('Reduced models of each domain', (
+            sweep_text(self.frequencies) if solved else 'not solved yet',),
+            self._mor_ref._size_rows())
 
     def __repr__(self) -> str:
         domains = ', '.join(self._mor_ref.domains)
@@ -1792,7 +1882,7 @@ class ROMCollection(PlotMixin):
         try:
             self._mor_ref.save_eigenmodes(**kwargs)
         except (ValueError, Exception) as e:
-            print(f"Warning: Could not auto-save eigenmodes for ROMCollection: {e}")
+            pr.warning("Could not save the eigenmodes", context=self._subject(), exc=e)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -1861,15 +1951,18 @@ def build_fom_result(fds, domain: str = 'global') -> FOMResult:
 def build_fom_collection(fds) -> FOMCollection:
     """Build a FOMCollection of per-domain FOMResults from a solved FDS."""
     if not fds.is_compound:
-        raise RuntimeError(
-            "fds.foms is only available for multi-solid (compound) structures. "
-            "For single-solid, use fds.fom."
-        )
+        typed = typed_of(fds)
+        raise RuntimeError(pr.error_text(
+            "The model has one domain: there are no results per domain",
+            context=subject_of(fds), hint=f"Its results are in `{typed}.fom`."))
     if not fds._Z_per_domain:
-        raise RuntimeError(
-            "No per-domain results found. "
-            "Call fds.solve(..., per_domain=True, store_snapshots=True) first."
-        )
+        typed = typed_of(fds)
+        solved = getattr(fds, '_Z_matrix', None) is not None
+        raise RuntimeError(pr.error_text(
+            "No results per domain yet", context=subject_of(fds),
+            note=f"The model was solved as a whole: `{typed}.fom` holds that result."
+            if solved else '',
+            hint=f"Run `{typed}.solve(..., per_domain=True)` first."))
 
     fom_list = [build_fom_result(fds, domain=d) for d in fds.domains]
     return FOMCollection(fom_list, _fds_ref=fds)
@@ -1879,7 +1972,7 @@ def build_fom_collection(fds) -> FOMCollection:
 # Assembly-netlist collections (repeat-N sections, imported projects)
 # =============================================================================
 
-class NetlistSection:
+class NetlistSection(PipelineObject):
     """One unique section of a netlist assembly.
 
     ``proj.fds.foms['cavity']`` returns this.  A section computed in this
@@ -1925,12 +2018,13 @@ class NetlistSection:
         if self._fom is None:
             meta = self._rec.get('fom')
             if self.kind != 'live' or not meta or self._root is None:
-                raise AttributeError(
-                    f"Section {self._name!r} is imported from "
-                    f"{self._rec.get('source')!r}: its full-order result is in "
-                    f"that project.")
+                raise AttributeError(pr.error_text(
+                    f"The full-order results of {self._name!r} are not in this project",
+                    items=[('imported from', str(self._rec.get('source')))],
+                    hint="Open that project to read them."))
             from cavsim3d.solvers import netlist_persistence as npz
             self._fom = npz.load_staged_fom(self._root, self._name, meta)
+            self._fom._typed_as = f'{self._typed()}.fom'
         return self._fom
 
     # -- forward the usual result API ---------------------------------------
@@ -1966,11 +2060,34 @@ class NetlistSection:
     def __contains__(self, key):
         return key in self._rec
 
+    def _typed(self) -> str:
+        return f'proj.fds.foms[{self._name!r}]'
+
+    def _subject(self) -> str:
+        return self._root.name if self._root is not None else ''
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        if self.kind != 'live':
+            return {}
+        return {'read': ('fom', 'Z_dict', 'S_dict', 'frequencies', 'ports'),
+                'plot': ('plot_s()', 'plot_z()')}
+
+    def _view_message(self) -> pr.Message:
+        if self.kind == 'live':
+            fom = self.fom
+            items = [Item('results', aside=sweep_text(fom.frequencies)),
+                     Item('ports', aside=', '.join(map(str, fom.ports)))]
+        else:
+            items = [Item('imported from', aside=str(self._rec.get('source'))),
+                     Item('files', aside='read from there' if self._rec.get('mode') == 'reference'
+                          else 'copied into this project')]
+        return self._view(f'Part {self._name}', (), items)
+
     def __repr__(self) -> str:
         return f"NetlistSection({self._name!r}, kind={self.kind!r})"
 
 
-class NetlistFOMs:
+class NetlistFOMs(PipelineObject):
     """Per-component FOM stage of an assembly NETLIST.
 
     Produced by ``fds.solve()`` when the project geometry is an assembly whose
@@ -2011,16 +2128,44 @@ class NetlistFOMs:
 
     def __getitem__(self, name: str) -> 'NetlistSection':
         if name not in self._components:
-            raise KeyError(
-                f"No section {name!r} in this netlist. Sections: "
-                f"{list(self._components)}")
+            raise KeyError(f"No part {name!r} here. Parts: {', '.join(self._components)}")
         return NetlistSection(name, self._components[name], self._root)
+
+    def _typed(self) -> str:
+        return f'{typed_of(self._fds_ref)}.foms'
+
+    def _subject(self) -> str:
+        return subject_of(self._fds_ref)
+
+    def _copies(self) -> Dict[str, int]:
+        """How many copies of each part the assembly holds."""
+        from cavsim3d.solvers.concatenation import netlist_instances
+        out: Dict[str, int] = {}
+        for _name, _key, base in netlist_instances(self._assembly):
+            out[base] = out.get(base, 0) + 1
+        return out
+
+    def _part_rows(self) -> List[Item]:
+        copies = self._copies()
+        return [Item(base, aside=' · '.join((
+            'solved here' if rec.get('kind') == 'live' else f"imported from {rec.get('source')}",
+            plural(copies.get(base, 1), 'copy', 'copies'))))
+            for base, rec in self._components.items()]
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        return {'one part': tuple(f'[{b!r}]' for b in self._components),
+                'next': (('roms',) if self._roms_cache is not None else ())
+                + (('concat',) if self._concat_cache is not None else ()) + ('reduce()',)}
+
+    def _view_message(self) -> pr.Message:
+        return self._view('Full-order results of each part', (), self._part_rows())
 
     def __repr__(self) -> str:
         parts = ", ".join(f"{b}({r.get('kind')})" for b, r in self._components.items())
         return f"NetlistFOMs([{parts}])"
 
     # -- stages ------------------------------------------------------------
+    @pr.chainable
     def reduce(self, tol: float = 1e-6, max_rank: Optional[int] = None) -> "NetlistROMs":
         """ROM stage: reduce each unique section once and stage its ROM into the
         single flat ``fds/foms/roms`` tree (``matrices/A_r_<domain>.h5`` …).
@@ -2036,7 +2181,6 @@ class NetlistFOMs:
         from cavsim3d.rom.reduction import check_reduce_args
         from cavsim3d.solvers import netlist_persistence as npz
         from cavsim3d.utils.timing import get_timing_registry
-        import cavsim3d.utils.printing as pr
         import shutil as _shutil
 
         check_reduce_args(tol, max_rank)
@@ -2051,98 +2195,91 @@ class NetlistFOMs:
         entries, changed = [], False
         reduced_now = []                    # sections reduced by this call
 
-        def announce():
-            """Header before the first section this call reduces."""
-            if not reduced_now:
-                pr.running("\n" + "=" * 60)
-                pr.running("Model Order Reduction")
-                pr.running("=" * 60)
-
-        try:
-            for base, rec in self._components.items():
-                if rec.get("kind") == "live":
-                    prev = existing.get(base)
-                    if (prev is not None and prev.get("tol") == float(tol)
-                            and prev.get("max_rank") == max_rank
-                            and (prev.get("reduction") or {}).get("beam") == rec.get("beam")
-                            and (roms_dir / "matrices" / f"A_r_{base}.h5").exists()):
-                        entries.append(prev)            # reduced so already: reuse
+        with live.progress('Reduction', self._subject()) as run:
+            try:
+                for base, rec in self._components.items():
+                    if rec.get("kind") == "live":
+                        prev = existing.get(base)
+                        if (prev is not None and prev.get("tol") == float(tol)
+                                and prev.get("max_rank") == max_rank
+                                and (prev.get("reduction") or {}).get("beam") == rec.get("beam")
+                                and (roms_dir / "matrices" / f"A_r_{base}.h5").exists()):
+                            entries.append(prev)            # reduced so already: reuse
+                            continue
+                        template = rec.get("rom_template")
+                        if template is None:
+                            raise RuntimeError(pr.error_text(
+                                f"The saved results of {base!r} do not say what its ports carry",
+                                context=self._subject(), note="An older version solved it.",
+                                hint=f"Solve again: `{typed_of(self._fds_ref)}.solve(..., "
+                                     f"rerun=True)`."))
+                        with live.progress('part', base) as part:
+                            entry = npz.reduce_staged_section(project_root, base, template,
+                                                              tol, max_rank)
+                            part.summary(f"{int(entry['n_full']):,} unknowns reduced to "
+                                         f"{entry['r']}")
+                        entries.append(entry)
+                        reduced_now.append(base)
+                        changed = True
                         continue
-                    template = rec.get("rom_template")
-                    if template is None:
-                        raise RuntimeError(
-                            f"Section '{base}' has no recorded port data (solved by an "
-                            "older version): solve the project again with rerun=True.")
-                    announce()
-                    entry = npz.reduce_staged_section(project_root, base, template,
-                                                      tol, max_rank)
-                    pr.info(f"  {base}: {entry['n_full']} -> {entry['r']} DOFs")
-                    entries.append(entry)
-                    reduced_now.append(base)
+                    if rec.get("local") and base in existing \
+                            and not existing[base].get("source_rom_dir"):
+                        entries.append(existing[base])      # copied earlier: reuse
+                        continue
                     changed = True
-                    continue
-                if rec.get("local") and base in existing \
-                        and not existing[base].get("source_rom_dir"):
-                    entries.append(existing[base])      # copied earlier: reuse
-                    continue
-                changed = True
-                if rec["kind"] == "imported" and rec.get("reduce"):
-                    # Full-order results but no reduced model: reduce them here
-                    # (the source is read, never written) and keep the result.
-                    import tempfile as _tf
-                    announce()
-                    work = Path(_tf.mkdtemp(prefix="cavsim3d_reduce_"))
+                    if rec["kind"] == "imported" and rec.get("reduce"):
+                        # Full-order results but no reduced model: reduce them here
+                        # (the source is read, never written) and keep the result.
+                        import tempfile as _tf
+                        work = Path(_tf.mkdtemp(prefix="cavsim3d_reduce_"))
+                        try:
+                            npz.reduce_source_into(Path(rec["source"]), work, tol, max_rank)
+                            entries.append(npz.stage_rom(work, base, project_root))
+                        finally:
+                            _shutil.rmtree(work, ignore_errors=True)
+                        reduced_now.append(base)
+                        continue
+                    src = Path(rec["source"])
                     try:
-                        npz.reduce_source_into(Path(rec["source"]), work, tol, max_rank)
-                        entries.append(npz.stage_rom(work, base, project_root))
-                    finally:
-                        _shutil.rmtree(work, ignore_errors=True)
-                    reduced_now.append(base)
-                    continue
-                src = Path(rec["source"])
-                try:
-                    npz.find_rom_dir(src)
-                except FileNotFoundError:
-                    raise FileNotFoundError(
-                        f"Imported section '{base}' has no saved reduced model "
-                        f"under {src}. Reduce it in its own project first "
-                        "(fds.fom.reduce / fds.foms.reduce).")
-                if rec.get("mode") == "reference":
-                    # read in place from the source project; nothing copied
-                    entries.append(npz.reference_rom(src, base, project_root))
-                else:
-                    entries.append(npz.stage_rom(src, base, project_root))
-        except BaseException:
-            if reduced_now:
-                # The sections reduced before the failure have new files:
-                # record them, and keep the others' entries as they were.
-                done = {e.get("domain"): e for e in entries}
-                npz.write_flat_structures(project_root, [
-                    done.get(b, existing.get(b)) for b in self._components
-                    if b in done or b in existing])
+                        npz.find_rom_dir(src)
+                    except FileNotFoundError:
+                        raise FileNotFoundError(pr.error_text(
+                            f"The imported part {base!r} has no saved reduced model",
+                            context=str(src),
+                            hint="Open that project and run `proj.fds.fom.reduce(tol=1e-6)` "
+                                 "(`proj.fds.foms.reduce(...)` with several domains).")) from None
+                    if rec.get("mode") == "reference":
+                        # read in place from the source project; nothing copied
+                        entries.append(npz.reference_rom(src, base, project_root))
+                    else:
+                        entries.append(npz.stage_rom(src, base, project_root))
+            except BaseException:
+                if reduced_now:
+                    # The sections reduced before the failure have new files:
+                    # record them, and keep the others' entries as they were.
+                    done = {e.get("domain"): e for e in entries}
+                    npz.write_flat_structures(project_root, [
+                        done.get(b, existing.get(b)) for b in self._components
+                        if b in done or b in existing])
+                    _shutil.rmtree(roms_dir / "concat", ignore_errors=True)
+                raise
+            if changed or [e.get("domain") for e in entries] != list(existing):
+                npz.write_flat_structures(project_root, entries)
+                # a joined model of the previous reduced models no longer applies
                 _shutil.rmtree(roms_dir / "concat", ignore_errors=True)
-            raise
-        if changed or [e.get("domain") for e in entries] != list(existing):
-            npz.write_flat_structures(project_root, entries)
-            # a joined model of the previous reduced models no longer applies
-            _shutil.rmtree(roms_dir / "concat", ignore_errors=True)
-        total_full = sum(int(e.get("n_full", 0)) for e in entries)
-        total_r = sum(int(e.get("r", 0)) for e in entries)
-        get_timing_registry().record(
-            "reduction", time.time() - t0, category="ROM",
-            full_dofs=total_full, reduced_dofs=total_r, n_domains=len(entries))
-        # report what this call reduced; the other sections' ROMs were reused
-        now = [e for e in entries if e.get("domain") in reduced_now]
-        now_full = sum(int(e.get("n_full", 0)) for e in now)
-        now_r = sum(int(e.get("r", 0)) for e in now)
-        if now_full:
-            pr.done(f"Reduction complete: {now_full} -> {now_r} DOFs "
-                    f"({100 * (1 - now_r / now_full):.1f}% compression)")
-        reused = [e.get("domain") for e in entries if e.get("domain") not in reduced_now]
-        if reused:
-            # nothing reduced: say so; otherwise the reuse is a detail
-            (pr.info if reduced_now else pr.done)(
-                f"Reduced models reused: {', '.join(reused)}")
+            total_full = sum(int(e.get("n_full", 0)) for e in entries)
+            total_r = sum(int(e.get("r", 0)) for e in entries)
+            get_timing_registry().record(
+                "reduction", time.time() - t0, category="ROM",
+                full_dofs=total_full, reduced_dofs=total_r, n_domains=len(entries))
+            # report what this call reduced; the other sections' ROMs were reused
+            now = [e for e in entries if e.get("domain") in reduced_now]
+            now_full = sum(int(e.get("n_full", 0)) for e in now)
+            now_r = sum(int(e.get("r", 0)) for e in now)
+            reused = [e.get("domain") for e in entries if e.get("domain") not in reduced_now]
+            run.summary(f"{now_full:,} unknowns reduced to {now_r}" if now_full else "",
+                        f"tol {tol:g}" if now_full else "",
+                        f"reused: {', '.join(map(str, reused))}" if reused else "")
         self._roms_cache = NetlistROMs(self._assembly, self._components, self._fds_ref,
                                        self._config, tol)
         return self._roms_cache
@@ -2156,13 +2293,14 @@ class NetlistFOMs:
                        if flat.exists() else [])
             domains = {e.get("domain") for e in entries}
             if not entries or any(b not in domains for b in self._components):
-                raise RuntimeError("No reduced models yet: call "
-                                   "proj.fds.foms.reduce(tol) first.")
+                raise self._need("No reduced models yet",
+                                 f"{self._typed()}.reduce(tol=1e-6)")
             tol = next((e.get("tol") for e in entries if e.get("tol") is not None), None)
             self._roms_cache = NetlistROMs(self._assembly, self._components,
                                            self._fds_ref, self._config, tol)
         return self._roms_cache
 
+    @pr.chainable
     def concatenate(self):
         """Join the parts at the full-order level -- with a beam only.
 
@@ -2174,10 +2312,11 @@ class NetlistFOMs:
         """
         if self._fds_ref is not None and self._fds_ref.beam_setup is not None:
             return self._concatenate_scattering()
-        raise NotImplementedError(
-            "FOM-level concatenation of an assembly netlist is not supported "
-            "(sections live on different meshes and would couple as dense "
-            "full-order blocks). Reduce first: fds.foms.reduce(tol).concatenate().")
+        raise NotImplementedError(pr.error_text(
+            "The parts of a netlist cannot be joined at full order", context=self._subject(),
+            note="They have meshes of their own and would couple as dense matrices.",
+            hint=f"`{self._typed()}.reduce(tol=1e-6).concatenate()` joins their reduced "
+                 f"models."))
 
     @property
     def concat(self):
@@ -2191,9 +2330,10 @@ class NetlistFOMs:
             except (OSError, ValueError):
                 pass
             if not saved or self._fds_ref.beam_setup is None:
-                raise RuntimeError("No joined model yet: call proj.fds.foms.concatenate() "
-                                   "(with a beam), or reduce first: "
-                                   "proj.fds.foms.reduce(tol).concatenate().")
+                raise self._need(
+                    "No joined model yet", f"{self._typed()}.reduce(tol=1e-6).concatenate()",
+                    note=f"With a beam, `{self._typed()}.concatenate()` joins the full-order "
+                         f"results too.")
             self._concatenate_scattering(announce=False)
         return self._concat_cache
 
@@ -2214,14 +2354,13 @@ class NetlistFOMs:
         the beams where they run through it (in the part's own frame).  A copy
         placed at z_i along the axis sees the beam's phase exp(-j k_b z_i):
         its beam columns get that factor and its path rows exp(+j k_b z_i)
-        (docs/theory/beam.md §9.10); the beam voltages of the copies add.
+        (docs/theory/generalised_matrices.md §10.6); the beam voltages of the copies add.
         Ports are joined as for the reduced models (the faces that face each
         other, checked mode by mode).  The result is saved in
         ``fds/foms/concat/``.
         """
         from cavsim3d.solvers.concatenation import (ConcatenatedSystem, chain_placement,
                                                     netlist_instances, netlist_joins)
-        import cavsim3d.utils.printing as pr
         fds = self._fds_ref
         setup = fds.beam_setup
         a = _beam.axis_index(setup.axis)
@@ -2230,9 +2369,8 @@ class NetlistFOMs:
             t = self._section_tilde(base)
             if (t is None or t.get('port_modes') is None or t.get('zref') is None
                     or not t.get('ports')):
-                raise RuntimeError(
-                    f"Part '{base}' has no beam results to join: solve the project with "
-                    "the beam (proj.fds.solve()).")
+                raise self._need(f"Part {base!r} has no beam results to join",
+                                 SOLVE.format(fds=typed_of(fds)))
             tildes[base] = t
         bases = list(tildes)
         freqs = np.asarray(tildes[bases[0]]['frequencies'])
@@ -2321,15 +2459,15 @@ class NetlistFOMs:
         concat._scattering_join = True
         concat._invalidate_cache()
         if announce:
-            pr.milestone(f"Joined {len(instances)} part copies through their generalised "
-                         f"scattering matrices (beam): {n_ext} external port mode(s), "
-                         f"{len(freqs)} frequencies (those of the full-order solve).")
+            live.line('Joining', self._subject(), plural(len(instances), 'part'),
+                      modes_text(n_ext),
+                      f"{sweep_text(freqs)} (those of the full-order solve)", "with the beam")
         self._concat_cache = concat
         concat.save(self._root / "fds" / "foms" / "concat")
         return concat
 
 
-class NetlistROMs:
+class NetlistROMs(PipelineObject):
     """Per-component ROM stage of an assembly netlist (see NetlistFOMs)."""
 
     def __init__(self, assembly, components, fds_ref, fom_config, tol):
@@ -2347,6 +2485,31 @@ class NetlistROMs:
     def __len__(self) -> int:
         return len(self._components)
 
+    def _typed(self) -> str:
+        return f'{typed_of(self._fds_ref)}.foms.roms'
+
+    def _subject(self) -> str:
+        return subject_of(self._fds_ref)
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        joined = self._concat_cache is not None or (
+            self._roms_dir / 'concat' / 'metadata.json').exists()
+        return {'next': (('concat',) if joined else ()) + ('concatenate()',)}
+
+    def _view_message(self) -> pr.Message:
+        flat = self._roms_dir / 'structures.json'
+        entries = json.loads(flat.read_text()).get('structures', []) if flat.exists() else []
+        size = {e.get('domain'): e for e in entries}
+        items = []
+        for base, rec in self._components.items():
+            e = size.get(base, {})
+            items.append(Item(base, aside=' · '.join(t for t in (
+                f"{int(e['n_full']):,} unknowns reduced to {e['r']}"
+                if e.get('n_full') and e.get('r') else '',
+                'imported' if rec.get('kind') != 'live' else '') if t)))
+        return self._view('Reduced models of each part',
+                          (f'tol {self._tol:g}',) if self._tol is not None else (), items)
+
     def __repr__(self) -> str:
         return f"NetlistROMs([{', '.join(self._components.keys())}])"
 
@@ -2354,6 +2517,7 @@ class NetlistROMs:
     def _roms_dir(self) -> Path:
         return Path(self._fds_ref._project_path) / "fds" / "foms" / "roms"
 
+    @pr.chainable
     def concatenate(self):
         """Couple the netlist: expand repeat counts, load each component's ROM
         (from this project's ``fds/foms/roms`` or from its referenced project),
@@ -2375,8 +2539,7 @@ class NetlistROMs:
         try:
             self._concat_cache.save(concat_dir)
         except Exception as e:
-            warnings.warn(f"Could not save concatenated system: {e}",
-                          UserWarning, stacklevel=2)
+            pr.warning("Could not save the joined model", context=self._subject(), exc=e)
         return self._concat_cache
 
     @property
@@ -2386,8 +2549,7 @@ class NetlistROMs:
             from cavsim3d.solvers.concatenation import ConcatenatedSystem
             concat_dir = self._roms_dir / "concat"
             if not (concat_dir / "metadata.json").exists():
-                raise RuntimeError("No concatenated system yet: call "
-                                   "roms.concatenate() first.")
+                raise self._need("No joined model yet", f"{self._typed()}.concatenate()")
             concat = ConcatenatedSystem.from_flat_roms(self._assembly, self._roms_dir)
             concat._save_dir = concat_dir
             concat.load_results(concat_dir)
@@ -2398,7 +2560,7 @@ class NetlistROMs:
 
     def _attach_beam(self, concat) -> None:
         """With beams: join the parts' reduced beam columns at every solve of
-        ``concat`` (docs/theory/beam_reduction.md §10.7).  Each copy of a part
+        ``concat`` (docs/theory/beam_reduction.md §12.7).  Each copy of a part
         sees the beam's phase at its position along the axis."""
         fds = self._fds_ref
         setup = fds.beam_setup if fds is not None else None
@@ -2410,12 +2572,13 @@ class NetlistROMs:
         missing = sorted({getattr(s, 'base_domain', s.domain) for s in structures
                           if getattr(s, 'reduced_beam', None) is None})
         if missing:
-            import cavsim3d.utils.printing as pr
+            typed = typed_of(fds)
             pr.warning(
-                f"Part(s) {', '.join(missing)} have no reduced beam column, so this joined "
-                "model has the port results only. Solve the project with the beam and "
-                "store_snapshots=True (an imported part: in its own project, then reduce it "
-                "there), and reduce again (proj.fds.foms.reduce(tol)).")
+                "The joined model has the port results only: the beam is missing in some parts",
+                context=self._subject(), items=[('without a reduced beam', ', '.join(missing))],
+                hint=f"Solve with the beam and `store_snapshots=True`, then run "
+                     f"`{typed}.foms.reduce(...)` again. An imported part is solved and reduced "
+                     f"in its own project.")
             return
         a = _beam.axis_index(setup.axis)
         shifts = chain_placement(structures, concat.connections)

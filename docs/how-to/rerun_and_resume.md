@@ -14,7 +14,7 @@ from cavsim3d.core.em_project import EMProject
 proj = EMProject(name="my_project", base_dir="./simulations")
 ```
 
-The output starts with `Project 'my_project' exists. Loading...`. The geometry, mesh, solver
+The output says that the project is reopened and what it holds. The geometry, mesh, solver
 results, reduced models and concatenated models are all available again, for example
 `proj.fds.fom`, `proj.fds.fom.rom` or `proj.fds.foms.roms.concat`.
 
@@ -37,9 +37,12 @@ port settings, materials or geometry counts as a different request. Before recom
 `solve()` prints what changed:
 
 ```text
-Simulation configuration has changed since the results were saved:
-  - fmin: 1.0 -> 1.5
-The request differs from the stored results -> recomputing (pass rerun=False to keep the stored ones).
+● The request differs from the stored results: solving again
+  my_project
+
+    fmin  1.0 -> 1.5
+
+  → rerun=False keeps the stored results.
 ```
 
 The same rule applies to `rom.solve()` and `concat.solve()`. Recomputing a full-order sweep
@@ -67,8 +70,11 @@ For a chain, `solve()` prints a plan with one line per part. A part solved befor
 same settings and the same geometry is reused, in the same session or after reopening:
 
 ```text
-Solve plan:
-  cell  geometry             reuse     its full-order results from an earlier solve
+● Solve plan
+  chain · repeated: cell (n=2)
+  Each part is solved once, on its own; the parts are joined through their port modes.
+
+    cell  reuse   geometry · its full-order results from an earlier solve
 ```
 
 The reduced models can be rebuilt with another tolerance at any time; they are reduced from

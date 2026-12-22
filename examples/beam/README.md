@@ -5,21 +5,25 @@ axis) is added to a project with `proj.add_beam(...)`. The same
 `proj.fds.solve(...)` then adds one column per beam and one row per voltage
 path to the port results: the generalised matrices
 
-- `fom.s_tilde = [[S, k], [h, z_b]]`: `k` are the waves the beam sends into the
-  port modes, `h` the beam voltage of each incoming wave, `z_b` the beam
-  impedance with every port mode matched;
-- `fom.z_tilde = [[Z, k_Z], [h_Z, z_oc]]`: the same with every port mode open.
+- `fom.z_tilde = [[Z, k_Z], [h_Z, z_oc]]`: port and beam voltages per port and
+  beam current, every port mode open;
+- `fom.s_csc = [[S, k], [h, z_b]]` (CSC-BEAM): `k` are the waves the beam sends
+  into the port modes, `h` the beam voltage of each incoming wave, `z_b` the
+  beam impedance with every port mode matched;
+- `fom.s_tilde` and `fom.y_tilde`: the beam as one more port, with waves
+  (dimensionless) or voltages (siemens).
 
-`fom.beam_impedance()` is the longitudinal impedance `Z_par = -z_b`
-(`ports='open'`: `-z_oc`). Labels: port modes `1(1)`, `2(1)`, ..., beams and
+`fom.beam_impedance()` is the longitudinal impedance `Z_par = z_b`
+(`ports='open'`: `z_oc`), with the beam voltage `v = -int E_z exp(+j k_b z) dz`. Labels:
+port modes `1(1)`, `2(1)`, ..., beams and
 paths `b(1)`, `b(2)`, ...; dictionary keys are excitation first, as for S:
-`b(1)b(1)` is `z_b`, `b(1)2(1)` is `k` from the beam into port 2 mode 1,
+in `s_csc_dict`, `b(1)b(1)` is `z_b`, `b(1)2(1)` is `k` from the beam into port 2 mode 1,
 `1(1)b(1)` is `h`.
 
 | file | what it shows |
 |---|---|
 | `collimator_impedance.py` | one solid, beam on the axis: `Z_par` of a collimator below the pipe cut-off, against Yokoya's small-angle estimate |
-| `collimator_in_parts.py` | two glued parts solved one by one, joined through their `s_tilde` (`foms.concatenate()`), against the same mesh solved in one piece |
+| `collimator_in_parts.py` | two glued parts solved one by one, joined through their `s_csc` (`foms.concatenate()`), against the same mesh solved in one piece |
 | `pillbox_rq_from_beam.py` | a beam added to a solved pillbox (only the beam columns are solved); R/Q from the pole of `Z_par`, against the eigenmode's R/Q |
 | `lossy_ring.py` | a lossy ceramic ring at the pipe wall: `Re Z_par` is the absorbed power; lossless, it vanishes |
 | `cells_coupled.py` | one pillbox cell repeated three times (`n=3`), solved once and joined with the beam, against the three cells in one piece; the same cell imported from a project solved without a beam |

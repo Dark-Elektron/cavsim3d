@@ -43,6 +43,7 @@ my_first_sim/
 *.ipynb.bak
 /CLAUDE.md
 /archive
+/latex
 
 # CAD translator logs (written next to exported STEP/IGES files)
 *.hlg

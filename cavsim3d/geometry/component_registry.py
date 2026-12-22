@@ -10,7 +10,8 @@ import json
 import pickle
 from pathlib import Path
 from datetime import datetime
-import warnings
+
+import cavsim3d.utils.printing as pr
 
 
 
@@ -301,7 +302,8 @@ class SolutionCache:
                     self._cache = data.get('cache', {})
                     self._access_order = data.get('order', [])
             except Exception as e:
-                warnings.warn(f"Failed to load cache: {e}")
+                pr.warning("Could not load the saved solution cache",
+                           context=str(self._persist_path), exc=e, note="It starts empty.")
     
     def save(self) -> None:
         """Save cache to disk."""

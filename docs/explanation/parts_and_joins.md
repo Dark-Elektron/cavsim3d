@@ -41,7 +41,7 @@ copies, and an imported part keeps the mesh it was solved on. Because coupled pa
 nothing but port modes, they are joined through the ports that face each other along the
 axis, not by port name.
 
-The mesh summary names the strategy and the reason; `asm.set_mesh_strategy("glued")` or
+The layout printed when meshing names the strategy and the reason; `asm.set_mesh_strategy("glued")` or
 `"coupled"` overrides it. `flip=True`, which turns a part end for end, is available for
 glued parts only: a coupled part must be solved in the orientation it is used.
 

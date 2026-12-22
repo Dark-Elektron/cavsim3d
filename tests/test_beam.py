@@ -8,10 +8,10 @@ Validates:
     and equals a beam solved from the start; removing it drops its results
   - direct and iterative (COCG) beam columns agree
   - a lossy slab: Re Z_par (open ports, below cutoff) is the absorbed power
-  - two glued parts: their S~ joined at the cut (foms.concatenate) matches the
-    model solved in one piece
+  - two glued parts: their S~_CSC joined at the cut (foms.concatenate) matches
+    the model solved in one piece
   - coupled parts (a part repeated, or imported): each solved once with the beam
-    in its own frame and joined through S~ with the phase of its position, match
+    in its own frame and joined through S~_CSC with the phase of its position, match
     the model solved in one piece; an imported part gets its beam columns
     computed in the importing project, its own project is never written
   - the beam definition: positions, labels, names; a beam leaving through a wall
@@ -259,7 +259,7 @@ def test_beam_impedance_pole_gives_the_eigenmode_rq(tmp_path):
 
 
 def test_glued_parts_joined_match_one_piece(tmp_path):
-    """Per-part S~ joined at the cut equals the model solved in one piece."""
+    """Per-part S~_CSC joined at the cut equals the model solved in one piece."""
     cfg = dict(fmin=3.0, fmax=4.0, nsamples=2, nportmodes=3, order=2, solver_type='direct')
     pa = EMProject(name="parts", base_dir=str(tmp_path), overwrite=True)
     pa.geometry = StepGuide()
@@ -278,7 +278,7 @@ def test_glued_parts_joined_match_one_piece(tmp_path):
     assert np.all(np.abs(z_join - z_one) < 0.05 * np.abs(z_one))   # measured 1 %
     np.testing.assert_allclose(joined.S_dict['1(1)2(1)'], res['S_dict']['1(1)2(1)'],
                                atol=0.02)
-    # z_oc of the join follows from S~ (Z~ derived), close to the one piece
+    # z_oc of the join follows from S~_CSC (Z~ derived), close to the one piece
     assert np.all(np.abs(joined.beam_impedance(ports='open')
                          - pb.fds.fom.beam_impedance(ports='open'))
                   < 0.05 * np.abs(pb.fds.fom.beam_impedance(ports='open')))
@@ -293,8 +293,8 @@ def test_glued_parts_joined_match_one_piece(tmp_path):
 
 def test_coupled_copies_join_like_one_piece(tmp_path):
     """A part repeated (n=2) is solved once, with the beam in its own frame; the
-    copies are joined through S~ with the phase of their position along the
-    axis.  The joined S~ matches the two cells solved as one piece."""
+    copies are joined through S~_CSC with the phase of their position along the
+    axis.  The joined S~_CSC matches the two cells solved as one piece."""
     one = EMProject(name="one", base_dir=str(tmp_path), overwrite=True)
     one.geometry = CellChain(n=2)
     one.add_beam('beam', **CELL_BEAM)
@@ -309,9 +309,13 @@ def test_coupled_copies_join_like_one_piece(tmp_path):
     St = joined.s_csc
     assert St.shape == ref.shape == (3, 3, 3)
     assert joined.tilde_labels == (['1(1)', '2(1)', 'b(1)'], ['1(1)', '2(1)', 'b(1)'])
-    assert np.abs(St - ref)[:, :2, :2].max() < 1e-2                     # measured 2.6e-3
-    assert np.allclose(St[:, 2, 2], ref[:, 2, 2], rtol=2e-2)            # z_b: 0.6 %
-    for block in (np.s_[:, :2, 2], np.s_[:, 2, :2]):                    # k and h: 1.5, 2.4 %
+    # The cell is meshed a little differently per platform (1041 elements on Windows,
+    # 1024 on Linux and macOS), and the join's error moves with it.  Measured on
+    # Windows / Linux: port block 2.6e-3 / 3.1e-3, z_b 0.6 / 2.5 %, k 1.5 / 2.1 %,
+    # h 2.4 / 3.1 %.
+    assert np.abs(St - ref)[:, :2, :2].max() < 1e-2
+    assert np.allclose(St[:, 2, 2], ref[:, 2, 2], rtol=3e-2)
+    for block in (np.s_[:, :2, 2], np.s_[:, 2, :2]):
         assert np.abs(St[block] - ref[block]).max() < 6e-2 * np.abs(ref[block]).max()
     # the joined model is saved, and the parts' beam files are in the flat tree
     root = tmp_path / "chain"
@@ -365,7 +369,7 @@ def test_coupled_beam_removed_and_added_again(tmp_path):
     assert not list((root / "fds" / "foms").rglob("*tilde*.h5"))
     assert not (root / "fds" / "foms" / "concat").exists()
     assert (root / "fds" / "foms" / "s" / "s_cell.h5").read_bytes() == s_before
-    with pytest.raises(NotImplementedError, match="Reduce first"):
+    with pytest.raises(NotImplementedError, match=r"\.reduce\(tol=1e-6\)"):
         chain.fds.foms.concatenate()
 
     chain.add_beam('beam', **CELL_BEAM)
@@ -404,13 +408,15 @@ def test_no_beam_bit_identical_and_added_later(tmp_path):
     later = _guide(tmp_path, "later", beam=False)
     r0 = later.fds.solve(**CFG)
     assert 'S_csc' not in r0 and not later.fds.fom.has_beam
-    # the port results do not depend on the beam
-    np.testing.assert_array_equal(ra['S'], r0['S'])
-    np.testing.assert_array_equal(ra['Z'], r0['Z'])
+    # the port results do not depend on the beam.  Two projects solved on their own
+    # agree to round-off, not bit for bit on every platform (macOS: 5e-11 relative)
+    np.testing.assert_allclose(ra['S'], r0['S'], rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(ra['Z'], r0['Z'], rtol=1e-9, atol=1e-12)
 
     S0, Z0 = r0['S'].copy(), r0['Z'].copy()
     later.add_beam('beam', x=0.05, y=0.025)
     rb = later.fds.solve(**CFG)          # only the beam columns are solved
+    # the same project: its port results are kept bit for bit
     np.testing.assert_array_equal(rb['S'], S0)
     np.testing.assert_array_equal(rb['Z'], Z0)
     np.testing.assert_allclose(rb['S_csc'], ra['S_csc'], rtol=1e-9, atol=1e-12)
@@ -469,8 +475,7 @@ def test_generalised_matrices_of_a_solve(tmp_path):
     Zt, Sc = fom.z_tilde, fom.s_csc
     np.testing.assert_allclose(Sc, bm.s_csc_from_z_tilde(Zt, Zref), rtol=1e-12)
     np.testing.assert_allclose(fom.s_tilde, bm.s_tilde_from_z_tilde(Zt, Zref), rtol=1e-9, atol=1e-12)
-    J = np.diag([1.0, 1.0, -1.0])
-    np.testing.assert_allclose(fom.y_tilde @ (J @ Zt), np.broadcast_to(np.eye(3), Zt.shape),
+    np.testing.assert_allclose(fom.y_tilde @ Zt, np.broadcast_to(np.eye(3), Zt.shape),
                                atol=1e-9)
     for key in ('Z_tilde', 'S_csc', 'S_tilde', 'Y_tilde'):
         assert res[key].shape == (2, 3, 3), key
@@ -529,7 +534,7 @@ def test_beam_definition_and_labels(tmp_path):
     np.testing.assert_array_equal(d['b(1)b(1)'], fom.s_csc[:, 2, 2])     # z_b
     np.testing.assert_array_equal(d['b(1)2(1)'], fom.s_csc[:, 1, 2])     # k: beam -> port 2
     np.testing.assert_array_equal(d['1(1)b(2)'], fom.s_csc[:, 3, 0])     # h: port 1 -> probe
-    np.testing.assert_array_equal(fom.beam_impedance(), -fom.s_csc[:, 2, 2])
+    np.testing.assert_array_equal(fom.beam_impedance(), fom.s_csc[:, 2, 2])
     np.testing.assert_array_equal(fom.beam_impedance('beam', path='probe'),
                                   fom.beam_impedance('b(1)', path='b(2)'))
     with pytest.raises(KeyError, match="no beam"):
@@ -605,7 +610,9 @@ def test_interrupted_beam_sweep_resumes(tmp_path, monkeypatch):
     monkeypatch.setattr(sc.SweepCheckpoint, "write", counting)
     res = p.fds.solve(**cfg)
     assert computed[0] == 2                              # only the missing samples
-    np.testing.assert_allclose(res['S_csc'], ref['S_csc'], rtol=1e-12, atol=1e-14)
+    # another project: equal to round-off, not bit for bit on every platform
+    # (macOS: 2e-10 relative)
+    np.testing.assert_allclose(res['S_csc'], ref['S_csc'], rtol=1e-9, atol=1e-12)
 
     # a different beam: the samples of the old one are not reused
     q = _guide(tmp_path, "moved")

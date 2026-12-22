@@ -28,11 +28,12 @@ Example (a pillbox with beam apertures)::
          .close('AXI'))
     solid = revolve(p)
 """
-import warnings
 
 import numpy as np
 from scipy.interpolate import BSpline
 from scipy.special import comb
+
+import cavsim3d.utils.printing as pr
 
 
 class MaterialRegion:
@@ -714,8 +715,7 @@ def revolve(profile, port_prefix='port', wall_name='default', interface_name='in
         if name.startswith(port_prefix):
             f.col = (1, 0, 0)
     if n_ports != len(apertures):
-        warnings.warn(
-            f"profile {profile.name!r}: found {n_ports} port face(s) for "
-            f"{len(apertures)} aperture(s) after revolving; check the contour.",
-            RuntimeWarning, stacklevel=2)
+        pr.warning(f"{pr.plural(n_ports, 'port face')} found for "
+                   f"{pr.plural(len(apertures), 'aperture')} of the contour",
+                   context=str(profile.name), hint="Check that the contour closes on the axis.")
     return geo

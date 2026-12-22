@@ -5,6 +5,7 @@ Handles HDF5 serialization and project management.
 
 from __future__ import annotations
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union, TypeVar
@@ -12,6 +13,8 @@ import h5py
 import numpy as np
 import scipy.sparse as sp
 import pickle
+
+import cavsim3d.utils.printing as pr
 # Import OCC modules as early as possible to avoid DLL conflicts with NGSolve on Windows
 # Some OCC modules share DLLs that NGSolve also bundles (e.g. TKSTEP, TKIGES)
 try:
@@ -32,6 +35,75 @@ if TYPE_CHECKING:
     import ngsolve
 
 T = TypeVar('T')
+
+# Netgen 6.2.2608 changed how a mesh is archived.  A mesh pickled before it
+# does not load after it when it carries a curved geometry: MemoryError, or
+# memory taken without bound.  A pickle from the other side of this version is
+# therefore never unpickled (load_ngsolve_pickle).
+MESH_ARCHIVE_CHANGE = (6, 2, 2608)
+
+_VERSION_RE = re.compile(rb"v(\d+)\.(\d+)\.(\d+)(?:-(\d+))?")
+
+
+class MeshVersionError(RuntimeError):
+    """A pickled NGSolve mesh or space that this NGSolve version cannot read."""
+
+
+def _version_text(v) -> str:
+    return ".".join(str(x) for x in v[:3])
+
+
+def pickle_version(path: Union[str, Path]) -> Optional[tuple]:
+    """Netgen version that wrote the NGSolve pickle at ``path``, as a tuple, or
+    None if the file has no version record.
+
+    ngcore ends every NGSolve pickle with the versions of the libraries that
+    wrote it and the minimum versions needed to read it; the newest of these
+    is the writer's.  Only the end of the file is read, nothing is unpickled.
+    """
+    path = Path(path)
+    with open(path, "rb") as f:
+        f.seek(max(0, path.stat().st_size - 4096))
+        tail = f.read()
+    found = [tuple(int(g or 0) for g in m.groups()) for m in _VERSION_RE.finditer(tail)]
+    return max(found) if found else None
+
+
+def running_ngsolve_version() -> Optional[tuple]:
+    """Version of the imported NGSolve as a tuple, None without NGSolve."""
+    version = getattr(ngs, "__version__", None)
+    if not isinstance(version, str):
+        return None
+    m = _VERSION_RE.search(b"v" + version.encode())
+    return tuple(int(g or 0) for g in m.groups()) if m else None
+
+
+def load_ngsolve_pickle(path: Union[str, Path]):
+    """Unpickle an NGSolve mesh or finite element space from ``path``.
+
+    Raises :class:`MeshVersionError`, without unpickling, when the file was
+    written on the other side of ``MESH_ARCHIVE_CHANGE`` than the running
+    NGSolve.
+    """
+    path = Path(path)
+    written, running = pickle_version(path), running_ngsolve_version()
+    if written is not None and running is not None:
+        old_file = written < MESH_ARCHIVE_CHANGE
+        if old_file != (running < MESH_ARCHIVE_CHANGE):
+            w, r = _version_text(written), _version_text(running)
+            if old_file:
+                raise MeshVersionError(
+                    f"{path} was saved with NGSolve {w}, whose meshes NGSolve {r} "
+                    f"cannot read (a curved one fails to load, and can take all free "
+                    f"memory). Open the project with NGSolve {w} (pip install "
+                    f"ngsolve=={w}, in another environment), or mesh and solve it "
+                    f"again with NGSolve {r}.")
+            raise MeshVersionError(
+                f"{path} was saved with NGSolve {w}, which NGSolve {r} cannot read. "
+                f"Open the project with NGSolve {w} or newer.")
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
 
 class NumpyEncoder(json.JSONEncoder):
     """Custom JSON encoder for NumPy types."""
@@ -163,26 +235,26 @@ class ProjectManager:
         project_path = self.base_dir / project_name
         
         if project_path.exists():
-            print(f"Project '{project_name}' already exists at {project_path}")
-            print("Options:")
-            print(" [L] Load existing data")
-            print(" [R] Rerun (OVERWRITE existing data)")
-            print(" [N] New name (Rename current project)")
+            pr.echo(f"Project '{project_name}' already exists at {project_path}")
+            pr.echo("Options:")
+            pr.echo(" [L] Load existing data")
+            pr.echo(" [R] Rerun (OVERWRITE existing data)")
+            pr.echo(" [N] New name (Rename current project)")
             
             choice = input("Select option [L/R/N]: ").strip().upper()
             
             if choice == 'R':
-                print(f"Overwriting project '{project_name}'...")
+                pr.echo(f"Overwriting project '{project_name}'...")
                 shutil.rmtree(project_path)
                 project_path.mkdir()
             elif choice == 'N':
                 new_name = input("Enter new project name: ").strip()
                 return self.prepare_project(new_name)
             elif choice == 'L':
-                print(f"Loading from '{project_name}'...")
+                pr.echo(f"Loading from '{project_name}'...")
                 return project_path
             else:
-                print("Invalid choice, defaulting to Load.")
+                pr.echo("Invalid choice, defaulting to Load.")
                 return project_path
 
         project_path.mkdir(parents=True, exist_ok=True)
@@ -234,9 +306,8 @@ class ProjectManager:
         # Try .pkl first
         mesh_path = path / "mesh.pkl"
         if mesh_path.exists():
-            with open(mesh_path, "rb") as f:
-                return pickle.load(f)
-        
+            return load_ngsolve_pickle(mesh_path)
+
         # Fallback to .vol
         mesh_path = path / "mesh.vol"
         if mesh_path.exists():
@@ -261,5 +332,4 @@ class ProjectManager:
         fes_path = path / "fes.pkl"
         if not fes_path.exists():
             return None
-        with open(fes_path, "rb") as f:
-            return pickle.load(f)
+        return load_ngsolve_pickle(fes_path)

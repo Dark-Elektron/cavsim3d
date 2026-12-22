@@ -1,7 +1,7 @@
 """The beam's blocks of reduced sections and their joins (cavsim3d.solvers.beam).
 
 Validates:
-  - S~ and Z~ convert into each other (stacked over the frequencies)
+  - S~_CSC and Z~ convert into each other (stacked over the frequencies)
   - the join of segments is the same in one batch of frequencies or in many
   - the joins and the reduced beam blocks run on one BLAS thread: many small
     dense solves, which a multithreaded BLAS slows down by 10-100x

@@ -60,27 +60,37 @@ No version has been released yet. The entries compare with the code published on
 - **Beam excitation.** `proj.add_beam(name, x=, y=)` adds a beam (a line current of 1 A
   at the speed of light along the main axis) and `proj.add_beam_path(name, ...)` a voltage
   path without current; both are saved in `project.json`. A full-order solve then also
-  returns the generalised matrices `fom.s_tilde = [[S, k], [h, z_b]]` and
-  `fom.z_tilde = [[Z, k_Z], [h_Z, z_oc]]` (labels `b(1)`, ...),
-  `fom.beam_impedance()` (Z_par = -z_b), `fom.beam_field(i)` and the plots
-  `plot_s_tilde()`, `plot_z_tilde()`, `plot_beam_impedance()`. The scattered field is
+  assembles the generalised impedance matrix `fom.z_tilde = [[Z, k_Z], [h_Z, z_oc]]` and
+  converts it to the CSC-BEAM matrix `fom.s_csc = [[S, k], [h, z_b]]`, the dimensionless
+  generalised scattering matrix `fom.s_tilde` (the beam as a port with waves, referred to
+  `fom.beam_zref`, 376.73 Ohm unless set) and the generalised admittance matrix
+  `fom.y_tilde` (labels `b(1)`, ...; docs/theory/generalised_matrices.md derives each from
+  the weak form, docs/theory/beam_conversions.md converts between them, and the conversions
+  are functions of `cavsim3d.solvers.beam`). The beam voltage is
+  v = -int E_z exp(+j k_b z) dz: the beam is a port oriented like the port modes, 1/2 Re(v i*)
+  is the power it gives the structure, and the beam row of `s_csc` is the negative of the
+  CSC-BEAM paper's. Also `fom.beam_impedance()` (Z_par = z_b),
+  `fom.beam_field(i)` and the plots `plot_z_tilde()`, `plot_s_csc()`, `plot_s_tilde()`,
+  `plot_beam_impedance()`. The scattered field is
   solved with the same factorisation as the port modes; the beam line need not be part of
   the mesh; materials off the beam line add a contrast load. Single parts and glued
-  parts (per part or in one piece); `foms.concatenate()` joins the parts' S~ at the faces
-  between them. A beam added to a solved project solves only the beam columns. Without
-  a beam the port results are unchanged. Files: `z_tilde/`, `s_tilde/`, `snapshots_beam/`,
-  `matrices/beam_<part>.h5`, `port_modes/beam_port_fields.pkl`. `beta = 1` and a beam in
-  vacuum only.
+  parts (per part or in one piece); `foms.concatenate()` joins the parts' S~_CSC at the
+  faces between them. A beam added to a solved project solves only the beam columns.
+  Without a beam the port results are unchanged. Files: `z_tilde/`, `s_csc/`,
+  `snapshots_beam/`, `matrices/beam_<part>.h5`, `port_modes/beam_port_fields.pkl`; an
+  `s_tilde/` folder of an earlier development version is read as `s_csc/`, and a `z_tilde`
+  or `s_csc` file saved with v = +int E_z exp(+j k_b z) dz (no `beam_voltage_sign`) has its
+  beam rows negated when read. `beta = 1` and a beam in vacuum only.
 - **Beams through repeated or imported parts.** Each unique part of a chain is solved
   once with the beam where it runs through it, in the part's own frame (the beam is given
   in the first part's frame; each next part sits with its joined face centred on the face
-  it joins). `proj.fds.foms.concatenate()` joins the copies through their S~, each with
+  it joins). `proj.fds.foms.concatenate()` joins the copies through their S~_CSC, each with
   the beam's phase at its position. A part imported from a project solved without a beam
   gets its beam columns computed in the importing project from its stored port
   solutions; that project is never written.
 - **Reduced models with the beam.** `fom.reduce(tol)` and `foms.reduce(tol)` reduce the
   beam column with the port columns when the full-order sweep kept its field snapshots:
-  `rom.s_tilde`, `rom.beam_impedance()` at any frequency of the band, without the mesh.
+  `rom.z_tilde`, `rom.s_csc`, `rom.beam_impedance()` at any frequency of the band, without the mesh.
   The PEC walls carry the beam's data as a lift; the beam's load and outputs, whose phase
   runs along the structure, are interpolated in frequency at Chebyshev points of the band
   widened by 10 % on each side (docs/theory/beam_reduction.md). `roms.concatenate()`
@@ -96,7 +106,7 @@ No version has been released yet. The entries compare with the code published on
   port mode and port, from the amplitudes of the beam current's spectral lines at the
   result's frequencies. `cavsim3d.analysis.bunch_train_spectrum()` gives the lines of a
   train of Gaussian bunches. Joined models now keep the reference impedances of their
-  port modes with S~.
+  port modes with S~_CSC.
 - The transverse kick per plane: `get_figures_of_merit()` adds `Vt_x`, `Vt_y`,
   `R/Q_t_x`, `R/Q_t_y`, `k_kick_x` and `k_kick_y` (the planes across the beam axis), and
   `get_rq()` returns the voltage with its phase as `V_complex`, so the multipole parts of
@@ -108,9 +118,41 @@ No version has been released yet. The entries compare with the code published on
   save S, Z and the beam blocks only, not the reduced solution of every frequency (709 MB
   for a module of two reduced cavities at 6001 frequencies). A field at one frequency is
   then solved again when asked for, and `concat.reduce()` solves the states it needs.
+- **One layout for everything the code prints**: warnings, errors, notices and finished
+  runs, with colour in a terminal and in Jupyter. A message names the project, the line of
+  the user's code and what to do. A line at the bottom shows what a run is doing and how
+  far it is; a summary replaces it when the run ends
+  ([how to read and control it](docs/how-to/output.md)).
+- `cavsim3d.set_output(progress=, color=, unicode=, width=)`, `cavsim3d.set_verbose()` and
+  `with cavsim3d.verbose():`. Warnings have the class `cavsim3d.CavsimWarning` (a
+  `UserWarning`), so they can be filtered.
+- Projects, geometries, the solver, its results, the reduced and the joined models show
+  what they hold and what can be called on them, with `print()` or as the last line of a
+  notebook cell. `solve()` returns a dictionary that shows as a table of its contents.
+- A warning when solves of an iterative sweep stop before reaching the tolerance, with how
+  many did.
 
 ### Changed
 
+- NGSolve 6.2.2608 (was 6.2.2506), which needs Python 3.10 or newer; Python 3.9 is no
+  longer supported. Netgen 6.2.2608 meshes a geometry slightly differently, so results
+  differ from 6.2.2506 within the discretisation error. NGSolve no longer links MKL: its
+  PARDISO loads MKL from the `mkl` package at run time, which stays a dependency on Linux
+  and Windows.
+- The direct sweep factorises A(w) once and updates the factorisation in place at the
+  next samples, orders the unknowns with METIS, refines a solution only after perturbed
+  pivots (options of NGSolve 6.2.2608), and stores A(w) as symmetric with either element
+  kind (first-kind matrices were stored in full). With NGSolve's defaults the upgrade made
+  sweeps slower. Measured on a 155k-unknown waveguide (6 samples, 4 port modes),
+  `solve()` took 12 s for a lossless model (20 s with NGSolve 6.2.2506, 41 s with
+  6.2.2608's defaults) and 14 s for a lossy one (40 s, 56 s), with a peak memory of
+  1.2 GB instead of 2.1 GB and 2.0 GB instead of 3.5 GB.
+- A project saved with an NGSolve older than 6.2.2608 opens without its mesh, with a
+  warning that says what to do. NGSolve 6.2.2608 cannot read those meshes: one of a curved
+  geometry failed to load, or took all free memory. A mesh file's version is now checked
+  before the file is read. The stored results and reduced models are read as before;
+  `solve(rerun=True)` meshes and solves the project again, or the older NGSolve, in another
+  environment, opens it unchanged.
 - `solve(solver_type='auto')` is the default: a direct factorisation when it fits in 60 %
   of the free memory (estimated from the number of unknowns and matrix entries), the
   iterative solver otherwise. The default used to be `'iterative'`.
@@ -119,7 +161,7 @@ No version has been released yet. The entries compare with the code published on
   `iterative_opts={'method': 'gmres'}` uses GMRES throughout. `tol` (default `1e-8`) is
   relative to the right-hand side; it used to be an absolute `1e-6`.
 - `rom.solve()`, `roms.solve()` and `concat.solve()` save the sweep's own results (S, Z,
-  snapshots, the beam's S~) and `timing.json`, not the whole project: the full-order
+  snapshots, the beam's S~_CSC) and `timing.json`, not the whole project: the full-order
   results and the reduced or coupled matrices are left as they are. A 13-frequency
   reduced sweep of the TESLA cavity took 1.1 s, almost all of it rewriting unchanged
   files; it now takes 0.1 s. The joined model of glued parts reduced per domain
@@ -145,6 +187,8 @@ No version has been released yet. The entries compare with the code published on
   folder name: `""`, `"."`, `".."`, a path or an absolute path raise `ValueError`.
 - `EMProject.load()` raises `FileNotFoundError` for a missing project, and `ValueError`
   with `overwrite=True`.
+- Reading or plotting results that do not exist yet raises an error that names the call to
+  run.
 - Log output: the `cavsim3d` logger writes to the current `sys.stdout` and no longer
   propagates to the root logger. Colour is used only in a terminal or in Jupyter, and
   `NO_COLOR` and `FORCE_COLOR` are honoured. Importing the package no longer reconfigures
@@ -196,6 +240,23 @@ No version has been released yet. The entries compare with the code published on
 
 ### Fixed
 
+- `concat.reduce(tol).solve()` computes its own sweep. When the joined model had stored a
+  sweep at the same frequencies, that one was returned instead.
+- A STEP file that could not be written, or eigenmodes that could not be saved after
+  `calculate_resonant_modes()`, passed unnoticed. Both are now a warning.
+- `get_resonant_frequencies()` and the `get_eigenvalues()` of several reduced domains gave
+  a deprecation warning about a method the caller had not used.
+- `plot_eigenvalues()` hid the error that stopped it behind "does not expose
+  calculate_resonant_modes()"; it now raises the error itself.
+- A project opened without its mesh warned "Could not save ROM structure metadata" each
+  time its reduced model was saved; the saved metadata are now kept as they are.
+- `solver_type='auto'` under-estimated the memory of a factorisation by up to 2.6 times
+  for first-kind elements, so it could choose one that did not fit in memory. The
+  estimate is fitted again to 19 factorisations of the new direct sweep (compact and long
+  geometries, orders 1-3, both element kinds, real and complex, up to 884k unknowns), and
+  lies above each of them.
+- `iterative_opts={'precond': 'hcurlamg'}` crashed the Python process (NGSolve's HCurlAMG,
+  above order 1). It is refused with a `ValueError` that points to `'bddc'`.
 - Locating points on a line through a mesh (the beam's voltage path, the field on axis
   of the figures of merit, `chain_axis_profile()`, the voltage path of a quasi-TEM port)
   could crash the process on a curved mesh: NGSolve was asked for points just outside

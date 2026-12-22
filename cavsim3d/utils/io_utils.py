@@ -5,6 +5,9 @@ import hashlib
 from typing import Optional
 from IPython import get_ipython
 
+import cavsim3d.utils.printing as pr
+import cavsim3d.utils.progress as live
+
 
 
 def is_interactive() -> bool:
@@ -38,7 +41,8 @@ def _ask(prompt: str) -> Optional[str]:
     if not is_interactive():
         return None
     try:
-        return input(prompt)
+        with live.paused():
+            return input(prompt)
     except _no_input_errors():
         return None
 
@@ -69,10 +73,8 @@ def get_user_confirmation(message: str, default: bool = True) -> bool:
         choice = _ask(f"\n{message}{suffix} ")
         if choice is None:
             # Callers expose force=True for scripts that really mean it.
-            print("\n[WARNING] No answer possible (non-interactive session).")
-            print(f"[PROMPT] {message}")
-            print("[ACTION] Not confirmed -- nothing was changed. "
-                  "Pass force=True to proceed without a prompt.")
+            pr.warning("Nothing was changed: this needs a yes, and nobody can answer here",
+                       note=message, hint="Pass `force=True` to go ahead without the question.")
             return False
         choice = choice.lower().strip()
         if not choice:
@@ -81,7 +83,7 @@ def get_user_confirmation(message: str, default: bool = True) -> bool:
             return True
         if choice in ('n', 'no'):
             return False
-        print("Please respond with 'y' or 'n'.")
+        pr.echo("Please answer y or n.")
 
 
 def ask_choice(message: str, choices, default: str) -> Optional[str]:
@@ -98,7 +100,7 @@ def ask_choice(message: str, choices, default: str) -> Optional[str]:
         choice = choice.strip() or default
         if choice in choices:
             return choice
-        print(f"Please answer one of {choices}.")
+        pr.echo(f"Please answer {pr.listed(choices, 'or')}.")
 
 def strip_timestamps(obj):
     """Recursively remove 'timestamp' keys from dicts/lists."""
@@ -130,7 +132,7 @@ def strip_keys(obj, keys_to_strip):
 def deep_diff(obj1, obj2, path=""):
     """Recursively compare two objects and return a list of difference descriptions."""
     diffs = []
-    if type(obj1) != type(obj2):
+    if type(obj1) is not type(obj2):
         diffs.append(f"{path}: type changed from {type(obj1).__name__} to {type(obj2).__name__}")
         return diffs
 

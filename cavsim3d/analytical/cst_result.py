@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import re
+import cavsim3d.utils.printing as pr
+import cavsim3d.utils.progress as live
 from cavsim3d.utils.plot_mixin import PlotMixin
+from cavsim3d.utils.views import sweep_text
 from scipy.interpolate import interp1d
 
 
@@ -83,9 +86,19 @@ class CSTResult(PlotMixin):
         self._n_modes_per_port: int = 1
 
         # Load all available parameters
+        self._skipped: List[pr.Item] = []       # files left out, and why
         self._load_all_s_parameters()
         self._load_all_z_parameters()
         self._load_all_y_parameters()
+        if self._skipped:
+            pr.warning(f"{pr.plural(len(self._skipped), 'exported file')} left out",
+                       context=str(self._export_folder), items=self._skipped)
+        live.line('CST results', self.project_folder.name, sweep_text(self._frequencies),
+                  f"{pr.plural(self._n_ports, 'port')}, up to "
+                  f"{pr.plural(self._n_modes_per_port, 'mode')} each",
+                  ', '.join(f"{len(d)} {n}" for n, d in (
+                      ('S', self._S_dict), ('Z', self._Z_dict), ('Y', self._Y_dict)) if d)
+                  + ' parameters')
 
     def _validate_folder(self) -> Path:
         """Validate project folder and return Export folder path."""
@@ -174,7 +187,7 @@ class CSTResult(PlotMixin):
         for filepath in s_param_files:
             match = self._FILENAME_PATTERN_S.search(filepath.name)
             if not match:
-                print(f"  Warning: Could not parse filename {filepath.name}, skipping.")
+                self._skipped.append(pr.Item(filepath.name, note="the name gives no ports"))
                 continue
 
             g = match.groups()
@@ -190,12 +203,12 @@ class CSTResult(PlotMixin):
 
             # Validate frequency consistency
             if len(freq_hz) != n_freqs:
-                print(f"  Warning: {filepath.name} has {len(freq_hz)} points, "
-                      f"expected {n_freqs}. Skipping.")
+                self._skipped.append(pr.Item(
+                    filepath.name, note=f"{len(freq_hz)} frequencies, not {n_freqs}"))
                 continue
 
             if not np.allclose(freq_hz, self._frequencies, rtol=1e-6):
-                print(f"  Warning: {filepath.name} has inconsistent frequencies. Skipping.")
+                self._skipped.append(pr.Item(filepath.name, note="other frequencies"))
                 continue
 
             # Store with key format matching PlotMixin: '{i}({m}){j}({n})'
@@ -207,11 +220,6 @@ class CSTResult(PlotMixin):
         self._n_ports = max(port_indices) if port_indices else 0
         self._n_modes_per_port = max(mode_indices) if mode_indices else 1
 
-        print(f"Loaded CST S-parameters from: {self.project_folder.name}")
-        print(f"  Frequency range: {self._frequencies[0]/1e9:.4f} - "
-              f"{self._frequencies[-1]/1e9:.4f} GHz ({n_freqs} points)")
-        print(f"  Ports: {self._n_ports}, Modes per port: {self._n_modes_per_port}")
-        print(f"  S-parameters loaded: {len(self._S_dict)}")
         self._build_s_matrix()
 
     def _build_s_matrix(self) -> None:
@@ -270,7 +278,7 @@ class CSTResult(PlotMixin):
 
             # Validate consistency
             if len(freq_hz) != n_freqs or not np.allclose(freq_hz, self._frequencies, rtol=1e-6):
-                print(f"  Warning: {filepath.name} has inconsistent frequencies. Skipping.")
+                self._skipped.append(pr.Item(filepath.name, note="other frequencies"))
                 continue
 
             key = f"{port_i}({mode_i}){port_j}({mode_j})"
@@ -278,7 +286,6 @@ class CSTResult(PlotMixin):
             if key not in self._available_params:
                 self._available_params.append(key)
 
-        print(f"  Z-parameters loaded: {len(self._Z_dict)}")
         self._build_z_matrix()
 
     def _build_z_matrix(self) -> None:
@@ -333,7 +340,7 @@ class CSTResult(PlotMixin):
             freq_hz, y_complex = self._load_s_parameter_file(filepath)
 
             if len(freq_hz) != n_freqs or not np.allclose(freq_hz, self._frequencies, rtol=1e-6):
-                print(f"  Warning: {filepath.name} has inconsistent frequencies. Skipping.")
+                self._skipped.append(pr.Item(filepath.name, note="other frequencies"))
                 continue
 
             key = f"{port_i}({mode_i}){port_j}({mode_j})"
@@ -341,7 +348,6 @@ class CSTResult(PlotMixin):
             if key not in self._available_params:
                 self._available_params.append(key)
 
-        print(f"  Y-parameters loaded: {len(self._Y_dict)}")
         self._build_y_matrix()
 
     def _build_y_matrix(self) -> None:
@@ -435,11 +441,11 @@ class CSTResult(PlotMixin):
     def Z_dict(self) -> Dict[str, np.ndarray]:
         """Z-parameters as dict: key → complex array."""
         if not self._Z_dict:
-            print("\n" + "!" * 60)
-            print("WARNING: No Z-parameter files found in CST Export folder.")
-            print("Z-parameters must be exported specifically from CST as .txt files.")
-            print("Automatic conversion from S-parameters is disabled to avoid accuracy issues.")
-            print("!" * 60 + "\n")
+            pr.warning("There are no Z-parameters in this CST export",
+                       context=str(self._export_folder),
+                       hint="Export them from CST as .txt files, like the S-parameters.",
+                       note="They are not converted from the S-parameters, which would "
+                            "lose accuracy.")
             return {}
         return self._Z_dict
 

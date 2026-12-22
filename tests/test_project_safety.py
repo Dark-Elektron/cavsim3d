@@ -82,9 +82,11 @@ def test_project_opens_when_its_solver_state_is_unreadable(tmp_path, damage):
     config = tmp_path / "broken" / "fds" / "config.json"
     if damage == "missing":
         config.unlink()
+        q = EMProject("broken", base_dir=tmp_path)
     else:
         config.write_text("{ not json")
-    q = EMProject("broken", base_dir=tmp_path)
+        with pytest.warns(UserWarning, match="Could not load the saved results"):
+            q = EMProject("broken", base_dir=tmp_path)
     assert q.geometry is not None
     q.fds.solve(config=CFG)
     assert q.fds.fom.S_dict is not None

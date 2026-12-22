@@ -3,11 +3,11 @@
 A round beam pipe of radius 100 mm tapers down to 50 mm and back up (the
 collimator of E. Gjonaj's 2019 slides).  ``proj.add_beam()`` puts a beam --
 a line current of 1 A travelling at the speed of light -- on the axis.  The
-solve then returns, next to the S-parameters, the generalised scattering
-matrix ``s_tilde = [[S, k], [h, z_b]]``: ``k`` is what the beam sends into
+solve then returns, next to the S-parameters, the CSC-BEAM matrix
+``s_csc = [[S, k], [h, z_b]]``: ``k`` is what the beam sends into
 each port mode, ``h`` the beam voltage of each incoming port wave, and
 ``z_b`` the beam impedance with every port mode matched.  The longitudinal
-impedance is ``Z_par = -z_b`` (``fom.beam_impedance()``).
+impedance is ``Z_par = z_b`` (``fom.beam_impedance()``).
 
 Below the TM01 cut-off of the 100 mm pipe (1.15 GHz) nothing radiates: Z_par
 is inductive and close to Yokoya's small-angle estimate
@@ -82,7 +82,7 @@ def main(fmin=0.1, fmax=1.1, nsamples=11, order=3, maxh=0.035, show=True):
     for fk, zk, yk in zip(f, zpar, yokoya(f)):
         print(f"{fk / 1e9:8.3f} {zk.real:10.4f} {zk.imag:10.4f} {yk.imag:9.4f}")
     # k: the waves the beam sends into the port modes (all evanescent here)
-    k = fom.s_tilde_dict
+    k = fom.s_csc_dict
     print(f"\nlargest |k| (beam -> port 1, modes 1-3): "
           f"{max(abs(k[f'b(1)1({m})']).max() for m in (1, 2, 3)):.2e}")
 

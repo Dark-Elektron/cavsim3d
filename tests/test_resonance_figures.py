@@ -409,8 +409,10 @@ def test_curving_fallback_names_the_sliver_edges():
     assert len(found) == 2 and all(length == pytest.approx(2e-6) for length, _ in found)
     assert {round(p[0], 6) for _, p in found} == {0.0, 0.1}
     assert tiny_edges(Box(Pnt(0, 0, 0), Pnt(0.1, 0.05, 0.2))) == []
-    with pytest.warns(UserWarning, match=r"2 sliver edge\(s\).*2\.0 um at \(0\.00, 50\.00, 200\.00\) mm"):
+    with pytest.warns(UserWarning) as caught:
         assert _curve_with_fallback(_FakeMesh(works_up_to=2), 4, shape=shape) == 2
+    text = " ".join(str(caught[0].message).split())           # whatever the line breaks
+    assert "2 sliver edge(s)" in text and "2.0 um at (0.00, 50.00, 200.00) mm" in text
 
 
 def test_curving_starts_at_the_order_reached_before():

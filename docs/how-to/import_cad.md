@@ -32,6 +32,7 @@ The importer takes ports from the file when it defines them (named entities cont
 of the model's main axis `port1` and `port2`. Always check the result:
 
 ```python
+print(geo)                       # file, size, solids, ports and mesh
 proj.fds.print_port_map()        # port geometry (rectangular, circular, coaxial, ...) and role
 geo.show()                       # port faces are drawn red
 ```

@@ -2,7 +2,6 @@
 
 import functools
 import inspect
-import json
 from abc import abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -233,20 +232,4 @@ class AxisymmetricGeometry(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save the solid as STEP plus the history that rebuilds it."""
-        geo_dir = Path(project_path) / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-        meta = {
-            'type': type(self).__name__,
-            'module': type(self).__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)

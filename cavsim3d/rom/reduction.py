@@ -2,7 +2,7 @@
 
 
 from __future__ import annotations
-from typing import TYPE_CHECKING, Tuple, Optional, Dict, List, Union, Literal
+from typing import TYPE_CHECKING, Tuple, Optional, Dict, List, Union, Literal, Sequence
 import numpy as np
 import scipy.linalg as sl
 import scipy.sparse as sp
@@ -23,9 +23,11 @@ import json
 from pathlib import Path
 from datetime import datetime
 import cavsim3d.utils.printing as pr
-from cavsim3d.utils.printing import read_log
+from cavsim3d.utils import progress as live
+from cavsim3d.utils.printing import Item, plural, read_log
+from cavsim3d.utils.views import (BEAM_PLOT, BEAM_READ, SweepResults, caption, subject_of,
+                                  sweep_text, typed_of)
 from cavsim3d.utils.threads import small_dense_blas
-import warnings
 import time
 import matplotlib.pyplot as plt
 from cavsim3d.geometry.base import _display_webgui_fallback
@@ -478,38 +480,32 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
 
         # Provide helpful warnings
         if not has_matrices:
-            pr.warning("No matrices found in solver. Ensure assemble_matrices() was called.")
+            pr.warning("There are no matrices to reduce", context=self._subject(),
+                       hint=f"Run `{typed_of(self.solver)}.solve(...)` first.")
             return
         if not self.solver.snapshots:
-            pr.warning("No snapshots found in solver. Ensure solve(..., store_snapshots=True) was called.")
-            if self.solver.n_domains > 1:
-                pr.warning("Multi-domain structure detected but only global snapshots available.")
-                pr.warning("         For multi-domain ROM, re-run solve() with per_domain=True:")
-                pr.warning("         solver.solve(fmin, fmax, nsamples, per_domain=True, store_snapshots=True)")
+            pr.warning("There are no field snapshots to reduce with", context=self._subject(),
+                       hint=f"Run `{self._solve_call()}` first.")
+
+    def _solve_call(self) -> str:
+        """The full-order solve that makes what a reduction needs, as it is typed."""
+        per = 'per_domain=True, ' if self.n_domains > 1 else ''
+        return f"{typed_of(self.solver)}.solve(..., {per}store_snapshots=True)"
 
     def _validate_snapshots_for_reduction(self) -> None:
         """Validate that required snapshots are available for reduction."""
         if not self._snapshots:
-            raise ValueError(
-                "No snapshots available. Ensure solver.solve() was called "
-                "with store_snapshots=True"
-            )
+            raise self._need("There are no field snapshots to reduce with", self._solve_call(),
+                             error=ValueError)
 
         # For multi-domain, we need per-domain snapshots
         if self.n_domains > 1:
             missing_domains = [d for d in self.domains if d not in self._snapshots]
             if missing_domains:
-                available = list(self._snapshots.keys())
-                raise ValueError(
-                    f"Per-domain snapshots required for multi-domain ROM.\n"
-                    f"  Missing snapshots for domains: {missing_domains}\n"
-                    f"  Available snapshots: {available}\n\n"
-                    f"Solution: Re-run the solver with per_domain=True:\n"
-                    f"  solver.solve(fmin, fmax, nsamples, per_domain=True, store_snapshots=True)\n\n"
-                    f"Then create a new ROM:\n"
-                    f"  rom = ModelOrderReduction(solver)\n"
-                    f"  rom.reduce(tol=1e-6)"
-                )
+                raise self._need(
+                    "Every domain needs field snapshots of its own to be reduced",
+                    self._solve_call(), error=ValueError,
+                    note=f"Missing: {', '.join(missing_domains)}.")
 
         # For single-domain, we can use either domain or global snapshots
         if self.n_domains == 1:
@@ -652,7 +648,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         Compute eigenvalues and eigenvectors for the reduced system.
         """
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         # Check cache
         cache_params = {
@@ -732,15 +728,6 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             raise ValueError(f"Invalid source: {source}. "
                              "Use 'auto', 'global', 'per_domain', or 'all'")
 
-    def get_eigenvalues(self, **kwargs):
-        """Deprecated alias for calculate_resonant_modes."""
-        warnings.warn("get_eigenvalues() is deprecated. Use calculate_resonant_modes() instead.",
-                      DeprecationWarning, stacklevel=2)
-        res = self.calculate_resonant_modes(**kwargs)
-        if isinstance(res, dict):
-            return {k: v[0] for k, v in res.items()}
-        return res[0]
-
     def _get_global_matrix_raw(self, auto_concatenate: bool = False) -> np.ndarray:
         """Get raw global (concatenated) matrix."""
         if self._A_r_global is not None:
@@ -753,9 +740,9 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             return self._A_r[self.domains[0]]
 
         if not auto_concatenate:
-            raise RuntimeError("Global matrix not available. Call concatenate() first.")
+            raise self._need("The reduced models are not joined yet",
+                             f"{self._typed()}.concatenate()")
 
-        pr.debug("Auto-concatenating to get global matrix...")
         self.concatenate()
         return self._A_r_global
 
@@ -832,8 +819,9 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 min_eigenvalue=self.DEFAULT_MIN_EIGENVALUE, n_modes=None)))
             if n_all > len(freqs):
                 lo, hi = (np.sqrt(w) / (2e9 * np.pi) for w in window)
-                pr.info(f"{n_all - len(freqs)} resonance(s) outside {lo:.4g}-{hi:.4g} GHz "
-                        "(the training band and 10 %) not listed; fmin/fmax list them.")
+                pr.info(f"{plural(n_all - len(freqs), 'resonance')} outside {lo:.4g} to "
+                        f"{hi:.4g} GHz (the training band and 10 %) not listed: `fmin` and "
+                        f"`fmax` list them")
 
         if n_modes is not None:
             freqs = freqs[:n_modes]
@@ -859,7 +847,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         try:
             self.save_eigenmodes(**kwargs)
         except (ValueError, Exception) as e:
-            pr.warning(f"Could not auto-save eigenmodes for ModelOrderReduction: {e}")
+            pr.warning("Could not save the eigenmodes", context=self._subject(), exc=e)
 
     # =========================================================================
     # Model Reduction
@@ -897,11 +885,14 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             if data is None:
                 data = _bm.load_beam_data(base / "matrices" / f"beam_{tag}.h5")
         if snaps is None or data is None or data.get('affine') is None:
-            pr.warning(f"  Beam ({domain}): " + _brom.missing_beam_reason(snaps, data))
+            _brom.warn_missing_beam((self._subject(), '' if domain == 'global' else domain),
+                                    snaps, data, typed_of(self.solver))
             return None
         if data.get('fingerprint') and data['fingerprint'] != tilde.get('fingerprint'):
-            pr.warning(f"  Beam ({domain}): the stored beam data belong to another beam "
-                       "definition; this reduced model carries no beam. Solve again.")
+            pr.warning("The reduced model carries no beam", context=self._subject(),
+                       note="The saved beam results belong to another beam than the one "
+                            "defined now.",
+                       hint=f"Run `{self._solve_call()}`, then reduce again.")
             return None
         port_modes = tilde.get('port_modes')
         if port_modes is None:
@@ -911,6 +902,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 'meta': {'names': tilde.get('names'), 'ports': tilde.get('ports'),
                          'fingerprints': tilde.get('fingerprints')}}
 
+    @pr.chainable
     def reduce(
         self,
         tol: float = 1e-6,
@@ -938,20 +930,12 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         for rank in (ranks or {}).values():
             check_reduce_args(tol, rank)
 
-        # Start file logging
-        _file_handler = None
-        if self.solver and hasattr(self.solver, '_project_path') and self.solver._project_path:
-            sub_folder = "fom/rom" if self.n_domains == 1 else "foms/roms"
-            log_dir = Path(self.solver._project_path) / "fds" / sub_folder
-            log_dir.mkdir(parents=True, exist_ok=True)
-            self._reduce_log_path = str(log_dir / "reduce.log")
-            _file_handler = pr.start_file_log(self._reduce_log_path)
+        log_path = self._results_dir()
+        if log_path is not None:
+            log_path = log_path / "reduce.log"
+            self._reduce_log_path = str(log_path)
 
-        try:
-            pr.running("\n" + "=" * 60)
-            pr.running("Model Order Reduction")
-            pr.running("=" * 60)
-
+        with pr.logged(log_path), live.progress('Reduction', self._subject()) as run:
             # Validate snapshots
             self._validate_snapshots_for_reduction()
 
@@ -964,21 +948,19 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             staged = {}
 
             for domain in self.domains:
-                pr.info(f"\nDomain: {domain}")
+                if self.n_domains > 1:
+                    run.stage(domain)
 
                 # Get snapshots for this domain
                 if domain in self._snapshots:
                     snapshots = self._snapshots[domain]
                 elif 'global' in self._snapshots and self.n_domains == 1:
                     # Single domain can use global snapshots
-                    pr.debug("  Using global snapshots (single-domain structure)")
                     snapshots = self._snapshots['global']
                 else:
                     # This shouldn't happen if _validate_snapshots_for_reduction passed
-                    raise ValueError(
-                        f"No snapshots for domain '{domain}'. "
-                        f"Available: {list(self._snapshots.keys())}"
-                    )
+                    raise self._need(f"{domain} has no field snapshots", self._solve_call(),
+                                     error=ValueError)
 
                 M = self._M[domain]
                 K = self._K[domain]
@@ -987,12 +969,10 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
 
                 # Check snapshot dimensions match
                 if snapshots.shape[0] != n:
-                    raise ValueError(
-                        f"Snapshot dimension mismatch for domain '{domain}': "
-                        f"snapshots have {snapshots.shape[0]} rows, but M has {n} DOFs. "
-                        f"This can happen if global snapshots are used for a multi-domain structure. "
-                        f"Solution: Re-run solver.solve() with per_domain=True"
-                    )
+                    raise self._need(
+                        f"The field snapshots of {domain} do not fit its matrices",
+                        self._solve_call(), error=ValueError,
+                        note=f"They have {snapshots.shape[0]:,} rows and the matrices {n:,}.")
 
                 # Determine rank for this domain
                 domain_max_rank = max_rank
@@ -1000,7 +980,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                     domain_max_rank = ranks[domain]
 
                 # With a beam: one basis for the port and the beam columns
-                # (docs/theory/beam_reduction.md §10.3)
+                # (docs/theory/beam_reduction.md §12.3)
                 beam_in = self._beam_inputs(domain)
                 if beam_in is not None:
                     snapshots = _brom.pod_snapshots(snapshots, beam_in['snapshots'],
@@ -1023,18 +1003,16 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                         red["W"] @ red["Q_L_inv"], K, M, beam_in['data'],
                         beam_in['port_modes'], C=self._C.get(domain),
                         D=self._D.get(domain), meta=beam_in['meta'])
-                    pr.info(f"  Beam: {len(beam_in['data']['affine']['nodes'])} "
-                            "interpolation frequencies of its phase")
+                    pr.info(f"{len(beam_in['data']['affine']['nodes'])} interpolation "
+                            f"frequencies of the beam's phase")
                 staged[domain] = (red, reduced_beam)
                 S, r, r_pod = red["S"], red["r"], red["r_pod"]
 
-                pr.info(f"  Full DOFs: {n}")
-                pr.info(f"  Snapshots: {n_snapshots}")
-                pr.info(f"  Reduced DOFs: {r}")
-                pr.info(f"  Compression: {100*(1-r/n):.1f}%")
-                pr.debug(f"  Singular value decay: {S[0]:.2e} → {S[min(r_pod, len(S)-1)]:.2e}")
+                run.outcome(f"{n:,} unknowns reduced to {r}, from "
+                            f"{plural(n_snapshots, 'snapshot')}")
+                pr.debug(f"singular values from {S[0]:.2e} to {S[min(r_pod, len(S) - 1)]:.2e}")
                 if red["n_filtered"]:
-                    pr.debug(f"  Filtered {red['n_filtered']}/{r_pod} near-zero mass eigenvalue(s)")
+                    pr.debug(f"{red['n_filtered']} of {r_pod} directions without mass left out")
 
                 total_full += n
                 total_reduced += r
@@ -1060,8 +1038,10 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             del staged
 
             _t_reduce = time.time() - _t_reduce_start
-            pr.done(f"Reduction complete: {total_full} -> {total_reduced} DOFs ({100*(1-total_reduced/total_full):.1f}% compression)")
-            pr.info("=" * 60)
+            run.summary(plural(self.n_domains, 'domain') if self.n_domains > 1 else '',
+                        f"{total_full:,} unknowns reduced to {total_reduced}",
+                        plural(n_snapshots, 'snapshot') if self.n_domains == 1 else '',
+                        f"tol {tol:g}", "with the beam" if self._reduced_beam else "")
 
             from cavsim3d.utils.timing import get_timing_registry
             get_timing_registry().record(
@@ -1089,14 +1069,12 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 self.solver._project_ref.save()
 
             return self
-        finally:
-            if _file_handler:
-                pr.stop_file_log(_file_handler)
 
     # =========================================================================
     # Frequency Domain Solution
     # =========================================================================
 
+    @pr.chainable
     def solve(
         self,
         fmin: float = None,
@@ -1145,20 +1123,15 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         # 3. Extract other options from merged cfg
         solver_type = cfg.get('solver_type', 'auto')
         rerun = cfg.get('rerun', None)   # None: auto, True: force, False: keep stored
-        verbose = cfg.get('verbose')     # None: keep the console verbosity
+        verbose = cfg.get('verbose')     # None: as set for the session
         store_snapshots = bool(cfg.get('store_snapshots', True))
 
-        # Start file logging
-        _file_handler = None
-        if self.solver and hasattr(self.solver, '_project_path') and self.solver._project_path:
-            sub_folder = "fom/rom" if self.n_domains == 1 else "foms/roms"
-            log_dir = Path(self.solver._project_path) / "fds" / sub_folder
-            log_dir.mkdir(parents=True, exist_ok=True)
-            self._log_path = str(log_dir / "solve.log")
-            _file_handler = pr.start_file_log(self._log_path)
+        log_path = self._results_dir()
+        if log_path is not None:
+            log_path = log_path / "solve.log"
+            self._log_path = str(log_path)
 
-        _prev_verbosity = pr.push_verbosity(verbose)
-        try:
+        with pr.logged(log_path, verbose):
             # Clear results if rerunning
             if rerun:
                 self._Z_matrix = None
@@ -1225,66 +1198,72 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                                 self.frequencies = H5Serializer.load_dataset(f["frequencies"])
 
                         has_results = True
-                        pr.milestone(f"  Loaded existing ROM results from {rom_dir}")
+                        pr.debug(f"reduced results loaded from {rom_dir}")
                     except Exception as e:
-                        pr.warning(f"  Could not load existing ROM results: {e}")
+                        pr.warning("Could not load the saved results of the reduced model",
+                                   context=str(rom_dir), exc=e, note="They are solved again.")
 
             if has_results and not rerun:
                 if rerun is False or _same_grid(self.frequencies, new_freqs):
-                    pr.milestone("  Returning existing ROM results for this sweep. "
-                                 "(Use rerun=True to force a re-solve)")
+                    live.line('Reduced sweep', self._subject(),
+                              f"stored results, {sweep_text(self.frequencies)}",
+                              "rerun=True solves again")
                     if self.n_domains == 1 and self._reduced_beam and not self._beam:
                         self._single_domain_beam()
                     return self._build_results_dict()
                 # A reduced solve costs milliseconds: re-solve rather than hand
                 # back results for a different band.
-                pr.info("  Requested sweep differs from the stored ROM results; re-solving.")
+                pr.info("other frequencies than those stored: solving")
 
             if not self._is_reduced:
-                raise ValueError("Must call reduce() first")
+                raise self._not_reduced()
 
-            pr.running(f"\nROM Solve: {fmin:.4f} - {fmax:.4f} GHz, {nsamples} samples")
+            with live.progress('Reduced sweep', self._subject()) as run:
+                self.frequencies = new_freqs
 
-            self.frequencies = new_freqs
+                _t_rom_solve = time.time()
+                if self.n_domains == 1:
+                    result = self._solve_single_domain(solver_type=solver_type,
+                                                       store_snapshots=store_snapshots)
+                else:
+                    result = self._solve_multi_domain(solver_type=solver_type)
 
-            _t_rom_solve = time.time()
-            if self.n_domains == 1:
-                result = self._solve_single_domain(solver_type=solver_type,
-                                                   store_snapshots=store_snapshots)
-            else:
-                result = self._solve_multi_domain(solver_type=solver_type)
-
-            from cavsim3d.utils.timing import get_timing_registry
-            get_timing_registry().record(
-                "ROM solve", time.time() - _t_rom_solve, category="ROM",
-                n_samples=nsamples,
-                reduced_dofs=int(sum(self._r.values())) if getattr(self, '_r', None) else None,
-            )
-            return result
-        finally:
-            pr.pop_verbosity(_prev_verbosity)
-            if _file_handler:
-                pr.stop_file_log(_file_handler)
+                from cavsim3d.utils.timing import get_timing_registry
+                get_timing_registry().record(
+                    "ROM solve", time.time() - _t_rom_solve, category="ROM",
+                    n_samples=nsamples,
+                    reduced_dofs=int(sum(self._r.values())) if getattr(self, '_r', None) else None,
+                )
+                size = sum(self._r.values()) if getattr(self, '_r', None) else 0
+                beam = self._beam or self._beam_per_domain
+                run.summary(sweep_text(self.frequencies),
+                            plural(self.n_domains, 'domain') if self.n_domains > 1 else '',
+                            f"{size:,} unknowns" if size else '', "with the beam" if beam else '')
+                return result
 
     def print_reduce_log(self) -> None:
         """Print the log file from the last reduce() call, if it exists."""
         log_path = getattr(self, '_reduce_log_path', None)
         if log_path:
-            print(read_log(Path(log_path)))
+            pr.echo(read_log(Path(log_path)))
         else:
-            print("No reduce log file available. Run reduce() first.")
+            pr.warning("No log yet", context=self._subject(), hint="`reduce(...)` writes one.")
 
     def _build_results_dict(self) -> Dict:
         """Build results dictionary for reduced solver."""
+        def labelled(results):
+            return SweepResults(results)._label('Reduced sweep results', (
+                self._subject(), sweep_text(self.frequencies)
+                if self.frequencies is not None else ''))
         if self.n_domains > 1:
             per_domain = getattr(self, '_per_domain_results', None)
-            return {
+            return labelled({
                 'frequencies': self.frequencies,
                 'per_domain': per_domain,
                 'Z_dict': self.Z_dict,
                 'S_dict': self.S_dict,
                 'x_r': getattr(self, '_x_r_snapshots', None),
-            }
+            })
         out = {
             'frequencies': self.frequencies,
             'Z': self._Z_matrix,
@@ -1296,7 +1275,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         if getattr(self, '_beam', None):
             from cavsim3d.solvers import beam as _bm
             out.update(_bm.results_entries(self._beam))
-        return out
+        return labelled(out)
 
     # =========================================================================
     # Persistence
@@ -1400,7 +1379,10 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         #     reuse across projects).  Requires the solver at save time.
         try:
             solver = getattr(self, 'solver', None)
-            if solver is not None and self._is_reduced and not results_only:
+            # Without its port modes (a project reopened without its mesh)
+            # the saved metadata are kept as they are.
+            if (solver is not None and self._is_reduced and not results_only
+                    and self.port_modes is not None):
                 ps = getattr(solver, 'port_solver', None)
                 struct_meta = {"structures": []}
                 imp = {"cutoff": {}, "mtype": {}, "eps": {}, "mu": {}, "zpv": {}}
@@ -1445,14 +1427,15 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 with open(path / "structures.json", "w") as fh:
                     fh.write(_payload)
         except Exception as e:
-            warnings.warn(f"Could not save ROM structure metadata: {e}")
+            pr.warning("Could not save the description of the reduced model",
+                       context=str(path), exc=e)
 
         # 5. Save eigenmodes
         if not results_only:
             try:
                 self.save_eigenmodes(path=eig_path_dir)
             except Exception as e:
-                warnings.warn(f"Could not save ROM eigenmodes to {eig_path_dir}: {e}")
+                pr.warning("Could not save the eigenmodes", context=str(eig_path_dir), exc=e)
 
         # 6. Save cached concatenation if available (a sweep's save: only if
         #    it was never saved)
@@ -1723,7 +1706,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 from cavsim3d.solvers.concatenation import ConcatenatedSystem
                 rom._concatenated = ConcatenatedSystem.load(concat_path, solver_ref=solver)
             except Exception as e:
-                pr.warning(f"Could not load concatenated system from {concat_path}: {e}")
+                pr.warning("Could not load the joined model", context=str(concat_path), exc=e)
 
         # Restore log paths if they exist on disk
         if solver and hasattr(solver, '_project_path') and solver._project_path:
@@ -1750,14 +1733,12 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         # Resolve 'auto' solver type
         if solver_type == 'auto':
             solver_type = 'iterative' if r >= self.ITERATIVE_SIZE_THRESHOLD else 'direct'
-            pr.debug(f"  Solver: {solver_type} (system size {r})")
+            pr.debug(f"{solver_type} solver: {r} unknowns")
 
         n_freq = len(self.frequencies)
         n_ports = B_r.shape[1]
 
         self._Z_matrix = np.zeros((n_freq, n_ports, n_ports), dtype=complex)
-
-        t0 = time.time()
 
         omegas = 2 * np.pi * self.frequencies  # (n_freq,)
 
@@ -1820,11 +1801,9 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 self._Z_matrix[k] = 1j * B_r.T @ x_r
 
             if gmres_failures > 0:
-                total_solves = n_freq * n_ports
-                pr.warning(f"  GMRES: {gmres_failures}/{total_solves} solves did NOT converge.")
-
-        t1 = time.time()
-        pr.done(f"  Solve loop: {t1 - t0:.3f}s ({n_freq} freq points)")
+                pr.warning(f"{gmres_failures} of {n_freq * n_ports} solves of the reduced "
+                           f"model did not converge", context=self._subject(),
+                           hint="`solver_type='direct'` solves them exactly.")
 
         # ================================================================
         # Store reduced snapshots for field reconstruction
@@ -1871,20 +1850,18 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
 
     def _single_domain_beam(self) -> None:
         """Z~ and S~_CSC of the single domain at the sweep's frequencies, from its
-        reduced beam column (docs/theory/beam_reduction.md §10.5)."""
+        reduced beam column (docs/theory/beam_reduction.md §12.5)."""
         domain = self.domains[0]
         self._beam, self._beam_snapshots = None, {}
         rb = self._reduced_beam.get(domain)
         if rb is None or self.frequencies is None or domain not in self._A_r:
             return
-        t0 = time.time()
         tilde = _brom.section_tilde(rb, self.frequencies, self._A_r[domain],
                                     self._B_r[domain], self._C_r.get(domain),
                                     self._D_r.get(domain), zref=self._get_port_impedance,
                                     zwave=self._port_wave_impedance)
         self._beam_snapshots = {domain: tilde.pop('y_b')}
         self._beam = tilde
-        pr.done(f"  Beam columns: {time.time() - t0:.3f}s")
 
     def _solve_multi_domain(self, **kwargs) -> Dict:
         """Solve multi-domain system: per-domain S/Z only."""
@@ -1906,7 +1883,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
     def get_reduced_structure(self, domain: str = None) -> ReducedStructure:
         """Get reduced structure data for concatenation."""
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         if domain is None:
             if self.n_domains == 1:
@@ -1969,7 +1946,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
     def get_all_structures(self) -> List[ReducedStructure]:
         """Get reduced structures for all domains."""
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
         return [self.get_reduced_structure(d) for d in self.domains]
 
     def concatenate(
@@ -1980,7 +1957,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         """Concatenate ROMs via port coupling."""
 
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         if others is None and self.n_domains > 1:
             structures = self.get_all_structures()
@@ -2017,7 +1994,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         if others is None and self._reduced_beam and all(
                 d in self._reduced_beam for d in self.domains):
             # the domains' S~_CSC joined at every solve of the coupled system
-            # (one beam frame: the parts are glued); docs/theory/beam_reduction.md §10.7
+            # (one beam frame: the parts are glued); docs/theory/beam_reduction.md §12.7
             from cavsim3d.solvers.beam import BeamSetup
             wave = getattr(self, '_port_wave_impedance_func', None)
             sections = [{'beam': self._reduced_beam[d], 'A': self._A_r[d], 'B': self._B_r[d],
@@ -2092,7 +2069,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
     ) -> Dict[str, Dict]:
         """Solve each domain independently and return per-domain results."""
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         if fmin is not None and fmax is not None and nsamples is not None:
             frequencies = np.linspace(fmin, fmax, nsamples) * 1e9
@@ -2214,7 +2191,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 'ports': domain_ports
             }
 
-            # The domain's beam column (docs/theory/beam_reduction.md §10.5)
+            # The domain's beam column (docs/theory/beam_reduction.md §12.5)
             self._beam_per_domain.pop(domain, None)
             rb = self._reduced_beam.get(domain)
             if rb is not None:
@@ -2257,7 +2234,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             bc = getattr(self.solver, 'bc', 'default')
             fes = HCurl(self.mesh, order=order, complex=True, dirichlet=bc,
                         **hcurl_flags(getattr(self.solver, 'nedelec', 'second')))
-            pr.debug(f"  Created FES for {domain}: {fes.ndof} DOFs")
+            pr.debug(f"finite element space of {domain}: {fes.ndof:,} unknowns")
             return fes
 
         raise ValueError(
@@ -2319,7 +2296,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         sweep kept none (``solve(store_snapshots=False)``)."""
         n_f = 0 if self.frequencies is None else len(self.frequencies)
         if not n_f:
-            raise ValueError("No reduced solution: call solve() first.")
+            raise self._not_solved()
         if not 0 <= freq_idx < n_f:
             raise ValueError(f"freq_idx {freq_idx} out of range [0, {n_f - 1}]")
         stored = (self._x_r_snapshots or {}).get(domain)
@@ -2364,7 +2341,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             Full-order solution vector
         """
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         if domain is None:
             if self.n_domains == 1:
@@ -2414,7 +2391,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             Reconstructed electric field
         """
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         # Handle multi-domain case
         if self.n_domains > 1:
@@ -2496,7 +2473,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         component: Literal['real', 'imag', 'abs'] = 'abs',
         field_type: Literal['E', 'H'] = 'E',
         clipping: Optional[Dict] = None,
-        euler_angles: Optional[List] = [45, -45, 0],
+        euler_angles: Optional[Sequence[float]] = (45, -45, 0),
         **kwargs
     ) -> None:
         """
@@ -2522,10 +2499,10 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             Additional arguments passed to Draw()
         """
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         if self.frequencies is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._not_solved()
 
         if freq_idx >= len(self.frequencies):
             raise ValueError(
@@ -2561,10 +2538,6 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                 f"Available: {domain_ports}"
             )
 
-        pr.info(f"\nField visualization at f = {freq / 1e9:.4f} GHz")
-        pr.info(f"  Domain: {domain}")
-        pr.info(f"  Excitation: {excitation_port}, mode {excitation_mode}")
-
         # Reconstruct field
         E_gf = self._reconstruct_field_gf(freq_idx, excitation_port, excitation_mode, domain)
 
@@ -2592,14 +2565,16 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         else:
             raise ValueError(f"Invalid component: {component}")
 
-        pr.debug(f"  Plotting: {plot_name}")
+        caption(f"{field_label} field", self._subject(), f"{freq / 1e9:.4f} GHz",
+                f"excited at {excitation_port}, mode {excitation_mode}", component,
+                "reduced model")
 
         draw_kwargs = kwargs.copy()
         if clipping:
             draw_kwargs['clipping'] = clipping
 
         if euler_angles:
-            draw_kwargs['euler_angles'] = euler_angles
+            draw_kwargs['euler_angles'] = list(euler_angles)
 
         _display_webgui_fallback(Draw(BoundaryFromVolumeCF(cf_plot), self.mesh, plot_name, **draw_kwargs))
     def plot_field_at_frequency(self, freq: float, **kwargs) -> None:
@@ -2614,13 +2589,13 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             Additional arguments passed to plot_field()
         """
         if self.frequencies is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._not_solved()
 
         freq_idx = int(np.argmin(np.abs(self.frequencies - freq)))
         actual_freq = self.frequencies[freq_idx]
 
         if abs(actual_freq - freq) / max(freq, 1e-10) > 0.01:
-            pr.debug(f"  Note: Using nearest frequency {actual_freq / 1e9:.4f} GHz")
+            pr.info(f"the nearest solved frequency is {actual_freq / 1e9:.4f} GHz")
 
         self.plot_field(freq_idx=freq_idx, **kwargs)
 
@@ -2698,7 +2673,7 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         """Plot singular value decay."""
 
         if not self._is_reduced:
-            raise ValueError("Must call reduce() first")
+            raise self._not_reduced()
 
         domains = [domain] if domain else self.domains
         n_plots = len(domains)
@@ -2763,49 +2738,72 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
     # Info and Diagnostics
     # =========================================================================
 
+    def _typed(self) -> str:
+        return typed_of(self.solver) + ('.fom.rom' if self.n_domains == 1 else '.foms.roms')
+
+    def _subject(self) -> str:
+        return subject_of(self.solver)
+
+    def _not_reduced(self) -> Exception:
+        return self._need("The model is not reduced yet", f"{self._reduce_call()}",
+                          error=ValueError)
+
+    def _reduce_call(self) -> str:
+        return (typed_of(self.solver) + ('.fom' if self.n_domains == 1 else '.foms')
+                + '.reduce(tol=1e-6)')
+
+    def _not_solved(self) -> Exception:
+        return self._need("The reduced model is not solved yet",
+                          f"{self._typed()}.solve(fmin=..., fmax=..., nsamples=...)",
+                          error=ValueError)
+
+    def _size_rows(self) -> List[Item]:
+        """The reduction of each domain, for a view."""
+        rows = []
+        for domain in self.domains:
+            r, W = self._r.get(domain), self._W.get(domain)
+            text = '' if r is None else (f"{W.shape[0]:,} unknowns reduced to {r}"
+                                         if W is not None else f"{r} unknowns")
+            rows.append(Item('reduction' if self.n_domains == 1 else domain,
+                             aside=text or 'not reduced yet'))
+        return rows
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        solved = self.frequencies is not None and self._Z_matrix is not None
+        beam = solved and self.has_beam
+        return {'read': (('Z_dict', 'S_dict', 'frequencies') if solved else ())
+                + (BEAM_READ if beam else ()),
+                'plot': (('plot_s()', 'plot_z()', 'plot_field()') if solved else ())
+                + ('plot_eigenvalues()', 'plot_singular_values()')
+                + (BEAM_PLOT if beam else ()),
+                'modes': ('get_resonant_frequencies()', 'get_external_q()',
+                          'get_figures_of_merit()'),
+                'next': ('solve()',)}
+
+    def _view_message(self) -> pr.Message:
+        items = self._size_rows()
+        if self._external_ports:
+            items.append(Item('ports', aside=', '.join(map(str, self._external_ports))))
+        band = (self._band or {})
+        if band.get('fmin_GHz') is not None:
+            items.append(Item('valid', aside=f"{band['fmin_GHz']:.5g} to {band['fmax_GHz']:.5g} "
+                                             f"GHz, the band it was reduced over"))
+        if self._reduced_beam:
+            items.append(Item('beam', aside='carried by the reduced model'))
+        solved = self.frequencies is not None
+        items.append(Item('results', aside=sweep_text(self.frequencies) if solved
+                          else 'none yet'))
+        return self._view('Reduced model', items=items, hint='' if solved else
+                          f"Run `{self._typed()}.solve(fmin=..., fmax=..., nsamples=...)`.")
+
     def print_info(self) -> None:
-        """Print ROM information."""
-        pr.info("\n" + "=" * 60)
-        pr.info("ModelOrderReduction Information")
-        pr.info("=" * 60)
-        pr.info(f"Structure: {'Compound' if self.n_domains > 1 else 'Single'}")
-        pr.info(f"Domains: {self.domains}")
-        pr.info(f"External ports: {self._external_ports}")
-        if self.n_domains > 1:
-            pr.info(f"All ports: {self._all_ports}")
+        """Print what the reduced model holds."""
+        pr.show(self._view_message())
 
-        print(f"\nSnapshots available: {list(self._snapshots.keys())}")
-
-        if self._is_reduced:
-            pr.info("\nPer-domain reduction:")
-            for domain in self.domains:
-                n = self._M[domain].shape[0]
-                r = self._r[domain]
-                ports = self.domain_port_map[domain]
-                pr.info(f"  {domain}: {n} → {r} DOFs, ports: {ports}")
-
-            pr.info(f"\nTotal: {self.total_dofs} → {self.total_reduced_dofs} DOFs")
-            pr.info(f"Compression: {100*self.compression_ratio:.1f}%")
-
-            if self.has_global_system:
-                pr.debug("\nGlobal system:")
-                pr.debug(f"  Global reduced DOFs: {self._r_global}")
-                pr.debug(f"  A_global shape: {self._A_r_global.shape}")
-                pr.debug(f"  B_global shape: {self._B_r_global.shape}")
-                if self._concatenated is not None:
-                    pr.debug(f"  External ports: {self._concatenated.ports}")
-
-            pr.debug(f"\nField reconstruction: {'Available' if self.can_reconstruct() else 'Not available'}")
-        else:
-            pr.info("\nNot yet reduced. Call reduce() first.")
-
-        if self.frequencies is not None:
-            pr.info("\nSolution available:")
-            pr.info(f"  Frequency range: {self.frequencies[0]/1e9:.4f} - "
-                  f"{self.frequencies[-1]/1e9:.4f} GHz")
-            pr.info(f"  Number of samples: {len(self.frequencies)}")
-
-        pr.info("=" * 60)
+    def __repr__(self) -> str:
+        size = sum(self._r.values()) if self._r else None
+        return (f"<ModelOrderReduction of {self._subject()}: "
+                f"{f'{size} unknowns' if size else 'not reduced'}>")
 
     def print_eigenfrequency_comparison(
         self,
@@ -2818,18 +2816,12 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
         rom_freqs = self.get_resonant_frequencies(n_modes=n_modes, filter_static=filter_static)
         ref_freqs = np.sort(reference)[:n_modes]
 
-        print("\n" + "=" * 60)
-        print("Eigenfrequency Comparison")
-        print("=" * 60)
-        print(f"{'Mode':<6}{reference_label:<15}{'ROM':<15}{'Error (%)':<12}")
-        print("-" * 48)
-
-        n_compare = min(n_modes, len(rom_freqs), len(ref_freqs))
-        for i in range(n_compare):
-            err = abs(rom_freqs[i] - ref_freqs[i]) / ref_freqs[i] * 100
-            print(f"{i:<6}{ref_freqs[i]/1e9:<15.4f}{rom_freqs[i]/1e9:<15.4f}{err:<12.2f}")
-
-        print("=" * 60)
+        rows = [Item(f"mode {i}", aside=f"{reference_label} {ref / 1e9:.4f} GHz · reduced "
+                                        f"{rom / 1e9:.4f} GHz · error "
+                                        f"{100 * abs(rom - ref) / ref:.2g} %")
+                for i, (ref, rom) in enumerate(zip(ref_freqs, rom_freqs))]
+        pr.show(pr.Message(None, "Resonant frequencies", (self._subject(),), rows,
+                           note='' if rows else "There is nothing to compare."))
 
     def get_reconstruction_info(self) -> Dict:
         """Get information about field reconstruction capability."""

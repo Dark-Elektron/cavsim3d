@@ -36,10 +36,16 @@ res = proj.fds.solve(fmin=1.6, fmax=2.9, nsamples=5, solver_type="direct")
 print(abs(res["S"][:, 1, 0]))
 ```
 
-After the solver's log, the last line shows five values of $|S_{21}|$, all equal to 1 to
-seven decimals or more:
+Each step reports itself in one line. The last line shows five values of $|S_{21}|$, all equal
+to 1 to seven decimals or more (your element counts and times differ a little):
 
 ```text
+● Project install_check · created in simulations
+● Part guide · RectangularWaveguide · 469 elements
+  ● port modes · port1, port2: TE10 · cutoff 1.499 GHz · 1.0 s
+  ● sweep · 5 frequencies · direct solver · 6.6 s
+● Frequency domain install_check · 5 frequencies, 1.6 to 2.9 GHz · 2 port modes ·
+  9,645 unknowns · 9.6 s
 [1.         1.         1.         1.         0.99999996]
 ```
 

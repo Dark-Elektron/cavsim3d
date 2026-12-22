@@ -2,13 +2,17 @@
 
 >>> from cavsim3d import EMProject
 >>> proj = EMProject(name="my_project", base_dir="./simulations")
+
+``set_output`` and ``set_verbose`` say what is shown while it runs, and
+``CavsimWarning`` is the category of its warnings.
 """
 
 __version__ = "0.1.0"
 
-__all__ = ["EMProject", "__version__"]
+__all__ = ["CavsimWarning", "EMProject", "__version__", "set_output", "set_verbose", "verbose"]
 
 from cavsim3d._netgen_occt import keep_netgen_occt_private
+from cavsim3d.utils.printing import CavsimWarning, set_output, set_verbose, verbose
 
 keep_netgen_occt_private()
 del keep_netgen_occt_private

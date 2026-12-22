@@ -12,7 +12,7 @@ Key concepts:
 """
 from __future__ import annotations
 
-from typing import List, Tuple, Dict, Optional, Callable, Union, Any, Literal
+from typing import List, Tuple, Dict, Optional, Callable, Union, Any, Literal, Sequence
 import time
 import re
 import numpy as np
@@ -41,6 +41,10 @@ import json
 from pathlib import Path
 from datetime import datetime
 import cavsim3d.utils.printing as pr
+from cavsim3d.utils import progress as live
+from cavsim3d.utils.printing import Item, plural
+from cavsim3d.utils.views import (BEAM_PLOT, BEAM_READ, SweepResults, caption, modes_text,
+                                  sweep_text, typed_of, subject_of)
 from cavsim3d.geometry.base import _display_webgui_fallback
 
 
@@ -203,7 +207,6 @@ def _warn_unresolved_join_modes(structures, connections) -> None:
     A mode that is not carried sees a magnetic wall at the join and is fully
     reflected there, so the coupled result is wrong wherever it propagates.
     """
-    import warnings
     seen = set()
     for (ia, pa), (ib, pb) in connections:
         for s, p in ((structures[ia], pa), (structures[ib], pb)):
@@ -220,12 +223,11 @@ def _warn_unresolved_join_modes(structures, connections) -> None:
                                     media.get('eps', 1.0), media.get('mu', 1.0))
             n_have = len(s.port_modes.get(p, {}))
             if n_prop and n_have < n_prop:
-                warnings.warn(
-                    f"Join at '{key[0]}' {p}: {n_have} port mode(s) carried, but "
-                    f"{n_prop} propagate below {band['fmax_GHz']:g} GHz. The others "
-                    f"are reflected at the join. Solve that part with "
-                    f"nportmodes={{'{p}': {n_prop}, ...}}.",
-                    UserWarning, stacklevel=3)
+                pr.warning(
+                    f"Fewer port modes than propagate at a join: {n_have} of {n_prop}",
+                    context=(key[0], p, f"below {band['fmax_GHz']:g} GHz"),
+                    note="The others are reflected at the join.",
+                    hint=f"Solve that part with `nportmodes={{{p!r}: {n_prop}, ...}}`.")
 
 
 class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMixin):
@@ -285,6 +287,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
     >>> concat = proj.fds.foms.concatenate()
     """
 
+    _TITLE = 'Joined model'
     DEFAULT_MIN_EIGENVALUE = MIN_EIGENVALUE  # omega^2 of 1 MHz: below is static
     ITERATIVE_SIZE_THRESHOLD = 10000
 
@@ -343,7 +346,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         self._domain_dofs: Optional[Dict[int, List[int]]] = None
         self._interface_dofs: Optional[set] = None
         self._interface_pairs: Optional[Dict[Tuple[int, int], set]] = None
-        self._local_to_global_maps: Optional[Dict[int, Dict[int, int]]] = None
 
         # Connection tracking
         self.connections: Optional[List[Conn]] = None
@@ -366,7 +368,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         self._snapshots: Optional[np.ndarray] = None
 
         # Beam: the reduced sections' S~_CSC, joined at the frequencies of every
-        # solve (docs/theory/beam_reduction.md §10.7); set by concatenate()
+        # solve (docs/theory/beam_reduction.md §12.7); set by concatenate()
         self._beam_join = None
         self._beam = None
 
@@ -415,9 +417,8 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         inst_keys = []
         for iname, key, base in instances:
             if base not in by_domain:
-                raise KeyError(
-                    f"Section '{base}' has no reduced model in {roms_dir}. "
-                    "Did the ROM stage (foms.reduce) run for it?")
+                raise KeyError(f"Part {base!r} has no reduced model in {roms_dir}: run "
+                               f"proj.fds.foms.reduce(tol=1e-6) first.")
             structures.append(_instance_copy(by_domain[base], iname))
             inst_keys.append(key)
 
@@ -427,7 +428,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         concat = cls(structures=structures,
                      mesh=structures[0].mesh, fes=structures[0].fes)
         concat.define_connections(connections)
-        concat.couple()
         # Where each section's saved mesh/FES live (project/mesh/{mesh,fes}_<base>.pkl),
         # so a 3D field can later be reconstructed per section for visualization.
         try:
@@ -440,6 +440,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         except Exception:
             concat._project_mesh_dir = None
             concat._project_root = None
+        concat.couple()
         return concat
 
     def _resolve_mesh_and_fes(self) -> None:
@@ -494,7 +495,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         from ngsolve import HCurl
         self.fes = HCurl(self.mesh, order=order, complex=True, dirichlet=bc,
                          **hcurl_flags(kind))
-        pr.debug(f"  Created unified FES: {self.fes.ndof} DOFs (order={order})")
+        pr.debug(f"finite element space: {self.fes.ndof:,} unknowns, order {order}")
 
     @property
     def project_sub_path(self) -> Path:
@@ -593,6 +594,18 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
     # DOF Mapping for Field Reconstruction
     # =========================================================================
 
+    def _domain_mesh_materials(self, domain: str) -> set:
+        """The mesh materials that make up *domain*."""
+        solver = self._solver_ref
+        fds = getattr(solver, 'solver', solver)      # a reduction holds its solver
+        if hasattr(fds, '_get_domain_mesh_materials'):
+            mats = set(fds._get_domain_mesh_materials(domain))
+            if mats != {domain}:
+                return mats
+        # no solver to ask: the materials named after the domain
+        return {m for m in self.mesh.GetMaterials()
+                if m == domain or m.startswith(domain + '/')} or {domain}
+
     def _build_domain_dof_maps(self) -> None:
         """
         Build and cache DOF mappings for all domains.
@@ -601,7 +614,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         - _domain_dofs: dict mapping struct_idx -> list of global DOF indices
         - _interface_dofs: set of DOFs shared between multiple domains
         - _interface_pairs: dict mapping (i,j) -> set of shared DOFs
-        - _local_to_global_maps: dict mapping struct_idx -> {local_dof: global_dof}
         """
         if self._domain_dofs is not None:
             return  # Already built
@@ -610,28 +622,11 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             raise ValueError("Cannot build DOF maps: mesh or fes not available")
         
         self._domain_dofs = {}
-        self._local_to_global_maps = {}
         all_dofs_by_domain = {}
         
-        # Resolve which mesh materials belong to each domain
-        def _get_domain_mats(domain_name):
-            """Get the set of mesh material names for a domain."""
-            # Try via solver chain: MOR -> FDS -> _get_domain_mesh_materials
-            solver = self._solver_ref
-            if solver is not None:
-                fds = getattr(solver, 'solver', solver)  # MOR.solver or FDS itself
-                if hasattr(fds, '_get_domain_mesh_materials'):
-                    mats = set(fds._get_domain_mesh_materials(domain_name))
-                    if mats != {domain_name}:
-                        return mats
-            # Fallback: scan mesh for materials prefixed with domain_name/
-            all_mats = set(self.mesh.GetMaterials())
-            matched = {m for m in all_mats if m == domain_name or m.startswith(domain_name + '/')}
-            return matched if matched else {domain_name}
-
         for struct_idx, struct in enumerate(self.structures):
             domain_name = struct.domain
-            domain_mats = _get_domain_mats(domain_name)
+            domain_mats = self._domain_mesh_materials(domain_name)
             domain_mats_str = {str(m) for m in domain_mats}
             dofs = set()
 
@@ -645,7 +640,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
 
             self._domain_dofs[struct_idx] = sorted(dofs)
             all_dofs_by_domain[struct_idx] = dofs
-            pr.debug(f"    Domain {struct_idx} ({domain_name}): {len(dofs)} global DOFs")
+            pr.debug(f"{domain_name}: {len(dofs):,} unknowns")
         
         # Find interface DOFs (shared between domains)
         self._interface_dofs = set()
@@ -659,24 +654,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                     self._interface_pairs[(i, j)] = shared
                     self._interface_pairs[(j, i)] = shared
         
-        pr.debug(f"  DOF mapping complete: {len(self._interface_dofs)} interface DOFs")
-
-    def _get_local_to_global_dof_map(self, struct_idx: int) -> Dict[int, int]:
-        """
-        Get mapping from local (structure) DOF indices to global DOF indices.
-        
-        Returns dict: local_dof -> global_dof
-        """
-        self._build_domain_dof_maps()
-        return self._local_to_global_maps[struct_idx]
-
-    def _invalidate_dof_cache(self) -> None:
-        """Invalidate DOF mapping caches."""
-        self._domain_dofs = None
-        self._interface_dofs = None
-        self._interface_pairs = None
-        self._local_to_global_maps = None
-        self._interface_scale_cache = {}
+        pr.debug(f"{len(self._interface_dofs)} unknowns shared between parts")
 
     # =========================================================================
     # Connection Definition
@@ -867,12 +845,11 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         self._training_band = (lo, hi)
         widest = max(b["fmax_GHz"] - b["fmin_GHz"] for b in bands)
         if (hi - lo) < 0.5 * widest:
-            import warnings
-            warnings.warn(
-                f"Section training bands overlap only in [{lo:.4g}, {hi:.4g}] GHz, "
-                "much narrower than the sections' individual bands. Coupled "
-                "results outside this window may be inaccurate or wrong.",
-                UserWarning, stacklevel=2)
+            pr.warning(
+                f"The training bands of the parts overlap only from {lo:.4g} to {hi:.4g} GHz",
+                context=self._subject(),
+                note="Results of the joined model outside this range may be inaccurate or "
+                     "wrong.")
 
     def _validate_connections(self) -> None:
         """Validate all connections."""
@@ -939,101 +916,101 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                 + " has 0 DOFs, so it cannot be joined: its reduction failed. Reduce "
                 "that part again.")
 
-        _t_couple = time.time()
+        with live.progress('Joining', self._subject()) as run:
+            _t_couple = time.time()
 
-        # Block-diagonal assembly of uncoupled structures
-        A_blocks = [np.asarray(s.Ard) for s in self.structures]
-        B_blocks = [np.asarray(s.Brd) for s in self.structures]
+            # Block-diagonal assembly of uncoupled structures
+            A_blocks = [np.asarray(s.Ard) for s in self.structures]
+            B_blocks = [np.asarray(s.Brd) for s in self.structures]
 
-        A_blk = sl.block_diag(*A_blocks).astype(complex, copy=False)
-        B_blk = sl.block_diag(*B_blocks).astype(complex, copy=False)
+            A_blk = sl.block_diag(*A_blocks).astype(complex, copy=False)
+            B_blk = sl.block_diag(*B_blocks).astype(complex, copy=False)
 
-        # Loss operators (zero blocks for lossless sections)
-        lossy = any(getattr(s, 'is_lossy', False) for s in self.structures)
+            # Loss operators (zero blocks for lossless sections)
+            lossy = any(getattr(s, 'is_lossy', False) for s in self.structures)
 
-        def _loss_blk(attr):
-            blocks = [np.asarray(getattr(s, attr)) if getattr(s, attr, None) is not None
-                      else np.zeros((s.r, s.r)) for s in self.structures]
-            return sl.block_diag(*blocks)
+            def _loss_blk(attr):
+                blocks = [np.asarray(getattr(s, attr)) if getattr(s, attr, None) is not None
+                          else np.zeros((s.r, s.r)) for s in self.structures]
+                return sl.block_diag(*blocks)
 
-        C_blk = _loss_blk('Crd') if lossy else None
-        D_blk = _loss_blk('Drd') if lossy else None
+            C_blk = _loss_blk('Crd') if lossy else None
+            D_blk = _loss_blk('Drd') if lossy else None
 
-        # Permute to [internal | external]
-        B_perm = B_blk @ self._permutation.T
-        B_int = B_perm[:, :self._n_internal]
-        B_ext = B_perm[:, self._n_internal:]
+            # Permute to [internal | external]
+            B_perm = B_blk @ self._permutation.T
+            B_int = B_perm[:, :self._n_internal]
+            B_ext = B_perm[:, self._n_internal:]
 
-        # Build and apply Kirchhoff constraints
-        F = self._build_incidence_matrix()
-        C = B_int @ F
+            # Build and apply Kirchhoff constraints
+            F = self._build_incidence_matrix()
+            C = B_int @ F
 
-        if C.shape[1] == 0:
-            # No internal connections (e.g. a single-section netlist). There
-            # are no Kirchhoff constraints, so the projector K and the null
-            # space basis M are both the identity and KM leaves the
-            # block-diagonal system untouched (verified: null_space of a (0,n)
-            # matrix IS exactly I_n, and K reduces to I).
-            #
-            # Building them explicitly would hand 0-sized arrays to pinvh and
-            # null_space. SciPy >= 1.15 tolerates that; every Python 3.9 build
-            # (SciPy <= 1.13) fails deep inside LAPACK, first in eigh
-            #   _flapack.error: (il>=1&&il<=n) failed ... zheevr:il=1
-            # and then in the SVD workspace query
-            #   ValueError: Internal work array size computation failed: -5
-            KM = np.eye(A_blk.shape[0])
-        else:
-            # The constraint-satisfying subspace is simply a basis for
-            # null(C^H). The orthogonal projector I - C(C^H C)^-1 C^H that used
-            # to be applied here acts as the identity on that basis (C^H N = 0
-            # => K_perp N = N, verified to ~5e-16), so building it cost a dense
-            # n x n product and a pinvh for nothing.
-            # C = B_int F is real, so its null space has a REAL orthonormal
-            # basis.  Keeping KM real makes KM^H = KM^T: the projection is then
-            # a Galerkin projection of the bilinear (complex-symmetric) lossy
-            # system as well as of the Hermitian lossless one.
-            C_real = np.real(C) if np.allclose(np.imag(C), 0.0) else C
-            KM = sl.null_space(C_real.T.conj(), rcond=rcond_null)
-            if KM.size == 0:
-                raise RuntimeError("Null space empty; constraints overconstrained.")
+            if C.shape[1] == 0:
+                # No internal connections (e.g. a single-section netlist). There
+                # are no Kirchhoff constraints, so the projector K and the null
+                # space basis M are both the identity and KM leaves the
+                # block-diagonal system untouched (verified: null_space of a (0,n)
+                # matrix IS exactly I_n, and K reduces to I).
+                #
+                # Building them explicitly would hand 0-sized arrays to pinvh and
+                # null_space. SciPy >= 1.15 tolerates that; every Python 3.9 build
+                # (SciPy <= 1.13) fails deep inside LAPACK, first in eigh
+                #   _flapack.error: (il>=1&&il<=n) failed ... zheevr:il=1
+                # and then in the SVD workspace query
+                #   ValueError: Internal work array size computation failed: -5
+                KM = np.eye(A_blk.shape[0])
+            else:
+                # The constraint-satisfying subspace is simply a basis for
+                # null(C^H). The orthogonal projector I - C(C^H C)^-1 C^H that used
+                # to be applied here acts as the identity on that basis (C^H N = 0
+                # => K_perp N = N, verified to ~5e-16), so building it cost a dense
+                # n x n product and a pinvh for nothing.
+                # C = B_int F is real, so its null space has a REAL orthonormal
+                # basis.  Keeping KM real makes KM^H = KM^T: the projection is then
+                # a Galerkin projection of the bilinear (complex-symmetric) lossy
+                # system as well as of the Hermitian lossless one.
+                C_real = np.real(C) if np.allclose(np.imag(C), 0.0) else C
+                KM = sl.null_space(C_real.T.conj(), rcond=rcond_null)
+                if KM.size == 0:
+                    raise RuntimeError("Null space empty; constraints overconstrained.")
 
-        # Project system onto constraint-satisfying subspace
-        self.A_coupled = KM.T.conj() @ A_blk @ KM
-        self.B_coupled = KM.T.conj() @ B_ext
-        self.W_coupled = KM.astype(complex, copy=False)
+            # Project system onto constraint-satisfying subspace
+            self.A_coupled = KM.T.conj() @ A_blk @ KM
+            self.B_coupled = KM.T.conj() @ B_ext
+            self.W_coupled = KM.astype(complex, copy=False)
 
-        # Ensure Hermitian symmetry
-        self.A_coupled = 0.5 * (self.A_coupled + self.A_coupled.T.conj())
+            # Ensure Hermitian symmetry
+            self.A_coupled = 0.5 * (self.A_coupled + self.A_coupled.T.conj())
 
-        if lossy:
-            self.C_coupled = KM.T @ C_blk @ KM
-            self.D_coupled = KM.T @ D_blk @ KM
-        else:
-            self.C_coupled = self.D_coupled = None
+            if lossy:
+                self.C_coupled = KM.T @ C_blk @ KM
+                self.D_coupled = KM.T @ D_blk @ KM
+            else:
+                self.C_coupled = self.D_coupled = None
 
-        pr.info(f"\nCoupled unified system: {A_blk.shape[0]} -> {self.A_coupled.shape[0]} DOFs")
-        pr.debug(f"  External port-modes: {self._n_external}")
-        pr.debug(f"  Internal port-modes (eliminated): {self._n_internal}")
-        pr.debug(f"  Connections: {self.n_connections}")
+            run.summary(plural(self.n_structures, 'part'), plural(self.n_connections, 'join'),
+                        modes_text(self._n_external),
+                        f"{A_blk.shape[0]} unknowns coupled to {self.A_coupled.shape[0]}")
 
-        from cavsim3d.utils.timing import get_timing_registry
-        get_timing_registry().record(
-            "couple", time.time() - _t_couple, category="CONCAT",
-            full_dofs=int(A_blk.shape[0]), reduced_dofs=int(self.A_coupled.shape[0]),
-            n_connections=self.n_connections, n_external=self._n_external,
-        )
+            from cavsim3d.utils.timing import get_timing_registry
+            get_timing_registry().record(
+                "couple", time.time() - _t_couple, category="CONCAT",
+                full_dofs=int(A_blk.shape[0]), reduced_dofs=int(self.A_coupled.shape[0]),
+                n_connections=self.n_connections, n_external=self._n_external,
+            )
 
-        if hasattr(self, '_mor_ref') and self._mor_ref:
-            self._mor_ref._A_r_global = self.A_coupled
-            self._mor_ref._B_r_global = self.B_coupled
-            self._mor_ref._W_r_global = self.W_coupled
+            if hasattr(self, '_mor_ref') and self._mor_ref:
+                self._mor_ref._A_r_global = self.A_coupled
+                self._mor_ref._B_r_global = self.B_coupled
+                self._mor_ref._W_r_global = self.W_coupled
 
-        # Automatic save after state is synchronized
-        if hasattr(self, '_solver_ref') and self._solver_ref and hasattr(self._solver_ref, '_project_ref'):
-            if self._solver_ref._project_ref:
-                self._solver_ref._project_ref.save()
+            # Automatic save after state is synchronized
+            if hasattr(self, '_solver_ref') and self._solver_ref and hasattr(self._solver_ref, '_project_ref'):
+                if self._solver_ref._project_ref:
+                    self._solver_ref._project_ref.save()
 
-        return self
+            return self
 
     def calculate_resonant_modes(self, **kwargs) -> Tuple[np.ndarray, np.ndarray]:
         """Compute eigenvalues and eigenvectors for the coupled system."""
@@ -1061,16 +1038,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         # Update cache
         self._resonant_mode_cache[cache_key] = res
         return res
-
-    def get_eigenvalues(self, **kwargs):
-        """Deprecated alias for calculate_resonant_modes."""
-        import warnings
-        warnings.warn("get_eigenvalues() is deprecated. Use calculate_resonant_modes() instead.",
-                      DeprecationWarning, stacklevel=2)
-        res = self.calculate_resonant_modes(**kwargs)
-        if isinstance(res, dict):
-            return {k: v[0] for k, v in res.items()}
-        return res[0]
 
     def get_eigenmodes(self, _auto_save=True, **kwargs):
         """Standardized API for eigenmode computation with auto-save."""
@@ -1105,7 +1072,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         try:
             self.save_eigenmodes(**kwargs)
         except (ValueError, Exception) as e:
-            pr.warning(f"Could not auto-save eigenmodes for ConcatenatedSystem: {e}")
+            pr.warning("Could not save the eigenmodes", context=self._subject(), exc=e)
 
     # =========================================================================
     # BaseEMSolver Interface
@@ -1155,9 +1122,10 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
 
     def print_port_map(self) -> None:
         """Print :meth:`port_map` as a table."""
-        print(f'{"port":8s}{"part":16s}{"its port":10s}modes')
-        for row in self.port_map():
-            print(f'{row["port"]:8s}{row["part"]:16s}{row["part_port"]:10s}{row["modes"]}')
+        rows = [Item(row["port"], row["part"], aside=f"its {row['part_port']} · "
+                                                     f"{modes_text(row['modes'])}")
+                for row in self.port_map()]
+        pr.show(pr.Message(None, "Ports of the joined model", (self._subject(),), rows))
 
     def _impedance_for(self, struct_idx: int, port: str, mode: int, freq: float) -> complex:
         """Port wave impedance, preferring the structure's OWN impedance
@@ -1333,7 +1301,11 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         cs._domain_dofs = None
         cs._interface_dofs = None
         cs._interface_pairs = None
-        cs._local_to_global_maps = None
+
+        # The parts and their ports are not saved with the joined model
+        cs.mesh = cs.connections = None
+        cs.structures = []
+        cs._external_port_mode_map = {}
         
         # Initialize result dicts for PlotMixin
         cs._S_dict = None
@@ -1458,6 +1430,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
     # Frequency Domain Solution
     # =========================================================================
 
+    @pr.chainable
     def solve(
         self,
         fmin: float = None,
@@ -1478,12 +1451,12 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         options: ``solver_type``, ``rerun``, ``verbose``, ``compute_s_params``.
         """
         if getattr(self, '_scattering_join', False):
-            raise RuntimeError(
-                "This model was joined through the parts' generalised scattering "
-                "matrices (beam): its results are those at the full-order "
-                f"frequencies ({len(self.frequencies)} samples, concat.frequencies). "
-                "Other frequencies need reduced models of the parts: "
-                "proj.fds.foms.reduce(tol).concatenate(), then solve that.")
+            raise RuntimeError(pr.error_text(
+                "This joined model has results at the full-order frequencies only",
+                context=(self._subject(), sweep_text(self.frequencies)),
+                note="It was joined with the beam, from the results of the parts.",
+                hint="Other frequencies need reduced models: "
+                     "`proj.fds.foms.reduce(tol=1e-6).concatenate()`, then solve that."))
         # 1. Merge config and kwargs (a full-order config may be reused: its
         # full-order options are accepted and have no effect here)
         cfg = (config or {}).copy()
@@ -1501,11 +1474,9 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         compute_s_params = cfg.get('compute_s_params', True)
         store_snapshots = bool(cfg.get('store_snapshots', True))
         solver_type = cfg.get('solver_type', 'auto')
-        verbose = cfg.get('verbose')     # None: keep the console verbosity
-        _prev_verbosity = pr.push_verbosity(verbose)
+        verbose = cfg.get('verbose')     # None: as set for the session
 
-        # Start file logging
-        _file_handler = None
+        log_path = None
         if self._solver_ref and hasattr(self._solver_ref, '_project_path') and self._solver_ref._project_path:
             project_path = Path(self._solver_ref._project_path)
             sub_path = "foms/concat"
@@ -1515,12 +1486,10 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                     sub_path = "fom/rom/concat"
                 else:
                     sub_path = "foms/roms/concat"
-            log_dir = project_path / "fds" / sub_path
-            log_dir.mkdir(parents=True, exist_ok=True)
-            self._log_path = str(log_dir / "solve.log")
-            _file_handler = pr.start_file_log(self._log_path)
+            log_path = project_path / "fds" / sub_path / "solve.log"
+            self._log_path = str(log_path)
 
-        try:
+        with pr.logged(log_path, verbose):
             if self.A_coupled is None:
                 raise ValueError("Must call couple() first")
 
@@ -1529,20 +1498,21 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             if band is not None:
                 lo, hi = band
                 if fmin < lo - 1e-9 or fmax > hi + 1e-9:
-                    import warnings
-                    warnings.warn(
-                        f"Sweeping {fmin:.4g}-{fmax:.4g} GHz extends beyond the "
-                        f"sections' shared training band [{lo:.4g}, {hi:.4g}] GHz; "
-                        "reduced-order results outside it are extrapolated and "
-                        "may be inaccurate or wrong.",
-                        UserWarning, stacklevel=2)
+                    pr.warning(
+                        f"The sweep goes beyond the training band, {lo:.4g} to {hi:.4g} GHz",
+                        context=(self._subject(), f"{fmin:.4g} to {fmax:.4g} GHz asked"),
+                        note="Reduced results outside it are extrapolated and may be "
+                             "inaccurate or wrong.")
 
             # --- Rerun protection ---
             has_results = (self._Z_matrix is not None)
             rerun = cfg.get('rerun', None)   # None: auto, True: force, False: keep stored
 
             # Check disk if in-memory is missing
-            if not has_results and not rerun and self._solver_ref and getattr(self._solver_ref, '_project_path', None):
+            # (a further reduced model has no folder: the one read here is that of the
+            # model it was reduced from, whose sweep is not its own)
+            if (not has_results and not rerun and not getattr(self, '_reduction_level', 0)
+                    and self._solver_ref and getattr(self._solver_ref, '_project_path', None)):
                 project_path = Path(self._solver_ref._project_path)
 
                 sub_path = "foms/concat"
@@ -1572,81 +1542,74 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                                 self.frequencies = H5Serializer.load_dataset(f["frequencies"])
 
                         has_results = True
-                        pr.milestone(f"  Loaded existing Concatenated results from {concat_dir}")
+                        pr.debug(f"joined results loaded from {concat_dir}")
                     except Exception as e:
-                        pr.warning(f"  Could not load existing Concatenated results: {e}")
+                        pr.warning("Could not load the saved results of the joined model",
+                                   context=str(concat_dir), exc=e, note="They are solved again.")
 
             if has_results and not rerun:
                 stored = self.frequencies
                 if rerun is False or (stored is not None and len(stored) == len(new_freqs)
                         and np.allclose(stored, new_freqs, rtol=1e-9, atol=0.0)):
-                    pr.milestone("  Returning existing concatenated results for "
-                                 "this sweep. (Use rerun=True to force a re-solve)")
+                    live.line('Joined sweep', self._subject(),
+                              f"stored results, {sweep_text(self.frequencies)}",
+                              "rerun=True solves again")
                     self._update_beam()
-                    return {
-                        "frequencies": self.frequencies,
-                        "Z": self._Z_matrix,
-                        "S": self._S_matrix if compute_s_params else None,
-                        "Z_dict": self.Z_dict,
-                        "S_dict": self.S_dict if compute_s_params else None,
-                    }
+                    return self._results_dict(compute_s_params)
                 # A coupled reduced solve is cheap: re-solve for the new band.
-                pr.info("  Requested sweep differs from the stored concatenated "
-                        "results; re-solving.")
+                pr.info("other frequencies than those stored: solving")
 
-            self.frequencies = new_freqs
-            n_ext = self._n_external
-            r = self.A_coupled.shape[0]
+            with live.progress('Joined sweep', self._subject()) as run:
+                self.frequencies = new_freqs
+                n_ext = self._n_external
+                r = self.A_coupled.shape[0]
 
-            pr.running(f"\nConcat Solve: {fmin:.4f} - {fmax:.4f} GHz, {nsamples} samples, "
-                       f"system size {r}")
+                if solver_type == 'auto':
+                    solver_type = 'iterative' if r >= self.ITERATIVE_SIZE_THRESHOLD else 'direct'
+                    pr.debug(f"{solver_type} solver: {r} unknowns")
 
-            if solver_type == 'auto':
-                solver_type = 'iterative' if r >= self.ITERATIVE_SIZE_THRESHOLD else 'direct'
-                pr.debug(f"  Solver: {solver_type} (system size {r})")
+                self._Z_matrix = np.zeros((nsamples, n_ext, n_ext), dtype=complex)
+                omegas = 2 * np.pi * self.frequencies
 
-            self._Z_matrix = np.zeros((nsamples, n_ext, n_ext), dtype=complex)
-            omegas = 2 * np.pi * self.frequencies
+                t0 = time.time()
 
-            t0 = time.time()
+                if self.is_lossy:
+                    x_all = self._solve_lossy(omegas, keep=store_snapshots)
+                elif solver_type == 'direct':
+                    x_all = self._solve_direct(omegas, n_ext, r, keep=store_snapshots)
+                else:
+                    x_all = self._solve_iterative(omegas, n_ext, r, keep=store_snapshots)
 
-            if self.is_lossy:
-                x_all = self._solve_lossy(omegas, keep=store_snapshots)
-            elif solver_type == 'direct':
-                x_all = self._solve_direct(omegas, n_ext, r, keep=store_snapshots)
-            else:
-                x_all = self._solve_iterative(omegas, n_ext, r, keep=store_snapshots)
+                _t_concat_solve = time.time() - t0
 
-            _t_concat_solve = time.time() - t0
-            pr.done(f"  Concat solve complete: {_t_concat_solve:.3f}s ({nsamples} frequencies)")
+                from cavsim3d.utils.timing import get_timing_registry
+                get_timing_registry().record(
+                    "concat solve", _t_concat_solve, category="CONCAT",
+                    n_samples=nsamples, reduced_dofs=int(r), n_external=n_ext,
+                )
 
-            from cavsim3d.utils.timing import get_timing_registry
-            get_timing_registry().record(
-                "concat solve", _t_concat_solve, category="CONCAT",
-                n_samples=nsamples, reduced_dofs=int(r), n_external=n_ext,
-            )
+                self._snapshots = np.array(x_all) if store_snapshots else None
 
-            self._snapshots = np.array(x_all) if store_snapshots else None
+                if compute_s_params:
+                    self._compute_s_from_z()
+                self._invalidate_cache()
+                self._update_beam()
 
-            if compute_s_params:
-                self._compute_s_from_z()
-            self._invalidate_cache()
-            self._update_beam()
+                # Automatic save after simulation: this sweep's results only
+                self._autosave_results()
 
-            # Automatic save after simulation: this sweep's results only
-            self._autosave_results()
+                run.summary(sweep_text(self.frequencies), modes_text(n_ext), f"{r} unknowns",
+                            "with the beam" if self._beam else "")
+                return self._results_dict(compute_s_params)
 
-            return {
-                "frequencies": self.frequencies,
-                "Z": self._Z_matrix,
-                "S": self._S_matrix if compute_s_params else None,
-                "Z_dict": self.Z_dict,
-                "S_dict": self.S_dict if compute_s_params else None,
-            }
-        finally:
-            pr.pop_verbosity(_prev_verbosity)
-            if _file_handler:
-                pr.stop_file_log(_file_handler)
+    def _results_dict(self, compute_s_params: bool) -> Dict:
+        return SweepResults({
+            "frequencies": self.frequencies,
+            "Z": self._Z_matrix,
+            "S": self._S_matrix if compute_s_params else None,
+            "Z_dict": self.Z_dict,
+            "S_dict": self.S_dict if compute_s_params else None,
+        })._label('Joined sweep results', (self._subject(), sweep_text(self.frequencies)))
 
     def _results_dir(self) -> Tuple[Optional[Path], Any]:
         """(folder, project) where this joined model's sweep is saved: its own
@@ -1686,7 +1649,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
 
     def _update_beam(self) -> None:
         """S~_CSC of the joined reduced sections at this sweep's frequencies
-        (docs/theory/beam_reduction.md §10.7), unless it is there already."""
+        (docs/theory/beam_reduction.md §12.7), unless it is there already."""
         join = getattr(self, '_beam_join', None)
         if join is None or getattr(self, 'frequencies', None) is None:
             return
@@ -1694,10 +1657,8 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         if (b is not None and len(b['frequencies']) == len(self.frequencies)
                 and np.allclose(b['frequencies'], self.frequencies, rtol=1e-9, atol=0.0)):
             return
-        t0 = time.time()
         self._beam = join(self.frequencies)
-        pr.done(f"  Beam: the sections' generalised scattering matrices joined "
-                f"({time.time() - t0:.3f}s)")
+        pr.debug("beam columns of the parts joined")
 
     def _solve_direct(self, omegas: np.ndarray, n_ext: int, r: int,
                       keep: bool = True) -> List[np.ndarray]:
@@ -1746,15 +1707,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         x_all = []
         failures = 0
 
-        num_freq = len(omegas)
-        pr.running(f"  Solving {num_freq} frequencies...")
-        
-        report_interval = max(1, num_freq // 10)
-        
-        for k, omega in enumerate(omegas):
-            if (k + 1) % report_interval == 0 or k == 0 or k == num_freq - 1:
-                pr.debug(f"    - Frequency {k+1}/{num_freq} ({self.frequencies[k]/1e9:.4f} GHz)")
-                
+        for k, omega in enumerate(live.each(omegas)):
             lhs = self.A_coupled - omega ** 2 * np.eye(r, dtype=complex)
             rhs = omega * self.B_coupled @ I_ext
 
@@ -1770,7 +1723,9 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             self._Z_matrix[k] = 1j * self.B_coupled.T.conj() @ x
 
         if failures > 0:
-            pr.warning(f"{failures} GMRES solves did not converge")
+            pr.warning(f"{failures} of {len(omegas) * n_ext} solves of the joined model did "
+                       f"not converge", context=self._subject(),
+                       hint="`solver_type='direct'` solves them exactly.")
 
         return x_all
 
@@ -1794,7 +1749,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         """The coupled solution (r x external port modes) at
         ``frequencies[freq_idx]``: the stored one, or solved again."""
         if not self.has_solution:
-            raise ValueError("No coupled solution: call solve() first.")
+            raise self._not_solved()
         n_f = len(self.frequencies)
         if not -n_f <= freq_idx < n_f:
             raise ValueError(f"freq_idx {freq_idx} out of range [0, {n_f - 1}]")
@@ -1855,19 +1810,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             bc = getattr(self._solver_ref, 'bc',
                          getattr(getattr(self._solver_ref, 'solver', None), 'bc', bc))
 
-        # Resolve domain mesh materials
-        def _get_domain_mats(domain_name):
-            solver = self._solver_ref
-            if solver is not None:
-                fds = getattr(solver, 'solver', solver)
-                if hasattr(fds, '_get_domain_mesh_materials'):
-                    mats = set(fds._get_domain_mesh_materials(domain_name))
-                    if mats != {domain_name}:
-                        return mats
-            all_mats = set(self.mesh.GetMaterials())
-            matched = {m for m in all_mats if m == domain_name or m.startswith(domain_name + '/')}
-            return matched if matched else {domain_name}
-
         # Global GridFunction
         E_gf = GridFunction(self.fes)                    # self.fes is complex
         global_vec = E_gf.vec.FV().NumPy()
@@ -1889,7 +1831,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             x_full_scaled = scales[struct_idx] * x_full_local
 
             # Create a fresh per-domain FES on the current mesh
-            domain_mats = _get_domain_mats(struct.domain)
+            domain_mats = self._domain_mesh_materials(struct.domain)
             region = self.mesh.Materials(region_pattern(domain_mats))
             # complex: GridFunction(real_fes, complex=True) is a REAL vector,
             # which silently dropped the imaginary part of the coefficients
@@ -1926,7 +1868,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                 global_vec[dof] = dof_values[dof] / dof_counts[dof]
                 n_interface += 1
 
-        pr.debug(f"  Reconstruction: {n_interior} interior + {n_interface} interface DOFs")
+        pr.debug(f"field put together from {n_interior} interior + {n_interface} shared unknowns")
         return E_gf
 
     def _reconstruct_field(
@@ -1956,7 +1898,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             Reconstructed electric field over the entire unified mesh
         """
         if not self.has_solution:
-            raise ValueError("No coupled solution: call solve() first.")
+            raise self._not_solved()
 
         if self.mesh is None:
             raise ValueError("No mesh available. Provide mesh to constructor.")
@@ -1976,7 +1918,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             scales = self._compute_interface_scaling_factors(
                 freq_idx, excitation_port, excitation_mode
             )
-            pr.debug(f"  Interface continuity scales: {[f'{abs(s):.3f}' for s in scales]}")
+            pr.debug(f"factors that match the parts: {[f'{abs(s):.3f}' for s in scales]}")
         else:
             scales = np.ones(self.n_structures, dtype=complex)
 
@@ -2024,130 +1966,10 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         
         return scales
 
-    def _propagate_interface_scales_dof(self, x_full_list: List[np.ndarray]) -> np.ndarray:
-        """
-        Propagate scaling factors through connection graph using DOF matching.
-        """
-        scales = np.ones(self.n_structures, dtype=complex)
-        processed = {0}  # First structure is reference
-        
-        if not self.connections:
-            return scales
-        
-        remaining = list(enumerate(self.connections))
-        max_iter = len(self.connections) + 1
-        
-        for _ in range(max_iter):
-            if not remaining:
-                break
-            
-            made_progress = False
-            still_remaining = []
-            
-            for conn_idx, ((sA, pA), (sB, pB)) in remaining:
-                if sA in processed and sB not in processed:
-                    ref_idx, new_idx = sA, sB
-                elif sB in processed and sA not in processed:
-                    ref_idx, new_idx = sB, sA
-                elif sA in processed and sB in processed:
-                    continue
-                else:
-                    still_remaining.append((conn_idx, ((sA, pA), (sB, pB))))
-                    continue
-                
-                # Compute scale using DOF-based matching
-                scale = self._compute_dof_scale(
-                    x_full_list[ref_idx], x_full_list[new_idx],
-                    ref_idx, new_idx,
-                    scales[ref_idx]
-                )
-                
-                scales[new_idx] = scale
-                processed.add(new_idx)
-                made_progress = True
-                
-                pr.debug(f"  Scale {ref_idx}->{new_idx}: {abs(scale):.4f}")
-            
-            remaining = still_remaining
-            
-            if not made_progress and remaining:
-                pr.warning("Disconnected structures detected")
-                for _, ((sA, _), (sB, _)) in remaining:
-                    if sA not in processed:
-                        scales[sA] = 1.0
-                        processed.add(sA)
-                    if sB not in processed:
-                        scales[sB] = 1.0
-                        processed.add(sB)
-                break
-        
-        return scales
-
-    def _compute_dof_scale(
-        self,
-        x_full_ref: np.ndarray,
-        x_full_new: np.ndarray,
-        ref_idx: int,
-        new_idx: int,
-        cumulative_scale_ref: complex
-    ) -> complex:
-        """
-        Compute scaling factor using interface DOF values.
-        """
-        # Get interface DOFs between these two domains
-        pair_key = (min(ref_idx, new_idx), max(ref_idx, new_idx))
-        if pair_key not in self._interface_pairs:
-            pr.warning(f"No interface between domains {ref_idx} and {new_idx}")
-            return cumulative_scale_ref
-        
-        interface_global_dofs = self._interface_pairs[pair_key]
-        
-        # Get local-to-global maps
-        l2g_ref = self._local_to_global_maps[ref_idx]
-        l2g_new = self._local_to_global_maps[new_idx]
-        
-        # Invert to get global-to-local
-        g2l_ref = {g: l for l, g in l2g_ref.items()}
-        g2l_new = {g: l for l, g in l2g_new.items()}
-        
-        # Collect values at interface DOFs
-        vals_ref = []
-        vals_new = []
-        
-        for g_dof in interface_global_dofs:
-            if g_dof in g2l_ref and g_dof in g2l_new:
-                l_ref = g2l_ref[g_dof]
-                l_new = g2l_new[g_dof]
-                if l_ref < len(x_full_ref) and l_new < len(x_full_new):
-                    vals_ref.append(x_full_ref[l_ref])
-                    vals_new.append(x_full_new[l_new])
-        
-        if not vals_ref:
-            pr.warning(f"No valid interface DOF values between {ref_idx} and {new_idx}")
-            return cumulative_scale_ref
-        
-        vals_ref = np.array(vals_ref)
-        vals_new = np.array(vals_new)
-        
-        # Filter near-zero
-        mask = (np.abs(vals_ref) > 1e-12) | (np.abs(vals_new) > 1e-12)
-        if not np.any(mask):
-            return cumulative_scale_ref
-        
-        vals_ref = vals_ref[mask]
-        vals_new = vals_new[mask]
-        
-        # Apply cumulative scale to reference
-        vals_ref_scaled = cumulative_scale_ref * vals_ref
-        
-        # Least squares: scale * vals_new ≈ vals_ref_scaled
-        denom = np.vdot(vals_new, vals_new)
-        if abs(denom) < 1e-14:
-            return cumulative_scale_ref
-        
-        scale = np.vdot(vals_new, vals_ref_scaled) / denom
-        
-        return scale
+    def _warn_no_interface(self, a: int, b: int) -> None:
+        pr.warning(f"{self.domains[a]} and {self.domains[b]} share no face",
+                   context=self._subject(),
+                   note="Their fields are drawn without a factor that matches them.")
 
     def clear_interface_scale_cache(self) -> None:
         """Clear the cached interface scaling factors."""
@@ -2177,7 +1999,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         component: Literal['real', 'imag', 'abs'] = 'abs',
         field_type: Literal['E', 'H'] = 'E',
         clipping: Optional[Dict] = None,
-        euler_angles: Optional[List] = [45, -45, 0],
+        euler_angles: Optional[Sequence[float]] = (45, -45, 0),
         enforce_continuity: bool = True,
         **kwargs
     ) -> None:
@@ -2185,7 +2007,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         Visualize field over the entire unified structure.
         """
         if self.frequencies is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._not_solved()
 
         if freq_idx >= len(self.frequencies):
             raise ValueError(f"freq_idx {freq_idx} out of range [0, {len(self.frequencies) - 1}]")
@@ -2200,11 +2022,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
 
         if excitation_port not in self.ports:
             raise ValueError(f"Port '{excitation_port}' not found. Available: {self.ports}")
-
-        pr.info(f"\nField visualization at f = {freq / 1e9:.4f} GHz")
-        pr.info(f"  Excitation: {excitation_port}, mode {excitation_mode}")
-        pr.debug(f"  Unified structure with {self.n_structures} domains: {self.domains}")
-        pr.debug(f"  Interface continuity: {'enabled' if enforce_continuity else 'disabled'}")
 
         # Reconstruct unified field WITH continuity enforcement
         E_gf = self._reconstruct_field(
@@ -2235,13 +2052,15 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         else:
             raise ValueError(f"Invalid component: {component}")
 
-        pr.debug(f"  Plotting: {plot_name}")
+        caption(f"{field_label} field", self._subject(), f"{freq / 1e9:.4f} GHz",
+                f"excited at {excitation_port}, mode {excitation_mode}", component,
+                "joined model")
 
         draw_kwargs = kwargs.copy()
         if clipping:
             draw_kwargs['clipping'] = clipping
         if euler_angles:
-            draw_kwargs['euler_angles'] = euler_angles
+            draw_kwargs['euler_angles'] = list(euler_angles)
 
         # plot_field draws the UNIFIED structure; a netlist concat has no such
         # mesh -- use plot_section_field()/plot_eigenmode(section_idx=...).
@@ -2261,7 +2080,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         Netlist sections live on independent meshes saved as
         ``<project>/mesh/{mesh,fes}_<base>.pkl``.  Returns ``(mesh, fes)``.
         """
-        import pickle
+        from cavsim3d.core.persistence import load_ngsolve_pickle
         struct = self.structures[section_idx]
         if struct.mesh is not None and struct.fes is not None:
             return struct.mesh, struct.fes
@@ -2287,10 +2106,8 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                 raise FileNotFoundError(
                     f"Section '{base}' mesh/FES not found in {mesh_dir} "
                     f"(need {mf.name} and {ff.name}).")
-            with open(mf, "rb") as fh:
-                mesh = pickle.load(fh)
-            with open(ff, "rb") as fh:
-                fes = pickle.load(fh)
+            # refused, unread, when another NGSolve version wrote them
+            mesh, fes = load_ngsolve_pickle(mf), load_ngsolve_pickle(ff)
             self._section_mesh_cache[base] = (mesh, fes)
         struct.mesh, struct.fes = mesh, fes
         return mesh, fes
@@ -2313,7 +2130,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         """
         from ngsolve import GridFunction, Norm, curl, BoundaryFromVolumeCF
         if not self.has_solution:
-            raise ValueError("No coupled solution — call solve() first.")
+            raise self._not_solved()
         if not (0 <= section_idx < self.n_structures):
             raise IndexError(f"section_idx {section_idx} out of range "
                              f"[0, {self.n_structures - 1}]")
@@ -2356,7 +2173,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
     def _section_coefficient_vectors(self, freq_idx, excitation_port=None):
         """Per-section full-order coefficient vectors from the coupled state."""
         if not self.has_solution:
-            raise ValueError("No coupled solution - call solve() first.")
+            raise self._not_solved()
         if excitation_port is None:
             excitation_port = self.ports[0]
         if excitation_port not in self.ports:
@@ -2703,11 +2520,11 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         Plot field at specific frequency (Hz).
         """
         if self.frequencies is None:
-            raise ValueError("No solution available.")
+            raise self._not_solved()
         freq_idx = int(np.argmin(np.abs(self.frequencies - freq)))
         actual_freq = self.frequencies[freq_idx]
         if abs(actual_freq - freq) / max(freq, 1e-10) > 0.01:
-            pr.debug(f"  Note: Using nearest frequency {actual_freq / 1e9:.4f} GHz")
+            pr.info(f"the nearest solved frequency is {actual_freq / 1e9:.4f} GHz")
         self.plot_field(freq_idx=freq_idx, **kwargs)
 
     # =========================================================================
@@ -2733,9 +2550,8 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                              f"[0, {self.n_structures - 1}]")
 
         evals, evecs, k = self._coupled_mode(mode_idx)
-        pr.info(f"\nEigenmode {mode_idx} at f = "
-                f"{np.sqrt(evals[k]) / (2 * np.pi) / 1e9:.4f} GHz "
-                f"(section {section_idx})")
+        pr.info(f"mode {mode_idx} at {np.sqrt(evals[k]) / (2 * np.pi) / 1e9:.4f} GHz in "
+                f"{self.domains[section_idx]}")
 
         x_uncoupled = self.W_coupled @ evecs[:, k]
         struct = self.structures[section_idx]
@@ -2790,7 +2606,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         # Compute scaling factors
         if enforce_continuity and self.n_structures > 1 and self.connections:
             scales = self._compute_eigenmode_scales(x_uncoupled)
-            pr.debug(f"  Eigenmode scales: {[f'{abs(s):.3f}' for s in scales]}")
+            pr.debug(f"factors that match the parts: {[f'{abs(s):.3f}' for s in scales]}")
         else:
             scales = np.ones(self.n_structures, dtype=complex)
         
@@ -2828,25 +2644,13 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
             bc = getattr(self._solver_ref, 'bc',
                          getattr(getattr(self._solver_ref, 'solver', None), 'bc', bc))
 
-        def _get_domain_mats(domain_name):
-            solver = self._solver_ref
-            if solver is not None:
-                fds = getattr(solver, 'solver', solver)
-                if hasattr(fds, '_get_domain_mesh_materials'):
-                    mats = set(fds._get_domain_mesh_materials(domain_name))
-                    if mats != {domain_name}:
-                        return mats
-            all_mats = set(self.mesh.GetMaterials())
-            matched = {m for m in all_mats if m == domain_name or m.startswith(domain_name + '/')}
-            return matched if matched else {domain_name}
-
         x_global_list = []
         for struct_idx, struct in enumerate(self.structures):
             start_r = self._structure_dof_offsets[struct_idx]
             x_reduced = x_uncoupled[start_r:start_r + struct.r]
             x_full_local = struct.reconstruct(x_reduced)
 
-            domain_mats = _get_domain_mats(struct.domain)
+            domain_mats = self._domain_mesh_materials(struct.domain)
             region = self.mesh.Materials(region_pattern(domain_mats))
             fes_local = HCurl(self.mesh, order=order, dirichlet=bc, complex=True,
                               definedon=region, **hcurl_flags(kind_of(self.fes)))
@@ -2903,7 +2707,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                 # Find shared DOFs between domains
                 pair_key = (min(ref_idx, new_idx), max(ref_idx, new_idx))
                 if pair_key not in self._interface_pairs:
-                    pr.warning(f"No interface between domains {ref_idx} and {new_idx}")
+                    self._warn_no_interface(ref_idx, new_idx)
                     scales[new_idx] = scales[ref_idx]
                     processed.add(new_idx)
                     made_progress = True
@@ -2928,11 +2732,12 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
 
                 processed.add(new_idx)
                 made_progress = True
-                pr.debug(f"  Scale {ref_idx}->{new_idx}: {abs(scales[new_idx]):.4f}")
+                pr.debug(f"factor {ref_idx}->{new_idx}: {abs(scales[new_idx]):.4f}")
 
             remaining = still_remaining
             if not made_progress and remaining:
-                pr.warning("Disconnected structures detected")
+                pr.warning("Some parts are not connected to the others", context=self._subject(),
+                           note="Their fields are drawn without a factor that matches them.")
                 for _, ((sA, _), (sB, _)) in remaining:
                     for s in (sA, sB):
                         if s not in processed:
@@ -2949,7 +2754,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         component: Literal['real', 'imag', 'abs'] = 'abs',
         field_type: Literal['E', 'H'] = 'E',
         clipping: Optional[Dict] = None,
-        euler_angles: Optional[List] = [45, -45, 0],
+        euler_angles: Optional[Sequence[float]] = (45, -45, 0),
         enforce_continuity: bool = True,
         **kwargs
     ) -> None:
@@ -2976,8 +2781,9 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         freq = np.sqrt(evals[k]) / (2 * np.pi)
         omega = 2 * np.pi * freq
         
-        if self.mesh is not None:   # the per-section path prints its own
-            pr.info(f"\nEigenmode {mode_idx} at f = {freq / 1e9:.4f} GHz")
+        caption(f"{field_type} field of mode {mode_idx}", self._subject(),
+                f"{freq / 1e9:.6g} GHz",
+                self.domains[section_idx] if self.mesh is None else '', component)
         
         # Reconstruct field
         E_gf = self.reconstruct_eigenmode(
@@ -3011,7 +2817,7 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         if clipping:
             draw_kwargs['clipping'] = clipping
         if euler_angles:
-            draw_kwargs['euler_angles'] = euler_angles
+            draw_kwargs['euler_angles'] = list(euler_angles)
         
         # A netlist concat has no unified mesh; the field was reconstructed on
         # ONE section, so draw it on that section's own mesh.
@@ -3148,10 +2954,14 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
     # Further Reduction
     # =========================================================================
 
+    @pr.chainable
     def reduce(self, tol: float = 1e-6, max_rank: Optional[int] = None) -> 'ReducedConcatenatedSystem':
         if getattr(self, '_scattering_join', False):
-            raise RuntimeError("A model joined through scattering matrices (beam) has no "
-                               "operator to reduce.")
+            raise RuntimeError(pr.error_text(
+                "There is nothing to reduce: the parts were joined from their results",
+                context=self._subject(),
+                hint="`proj.fds.foms.reduce(tol=1e-6).concatenate()` joins reduced models, "
+                     "which can be reduced further."))
         return self._reduce(tol, max_rank)
 
     def _reduce(self, tol: float = 1e-6, max_rank: Optional[int] = None) -> 'ReducedConcatenatedSystem':
@@ -3205,59 +3015,70 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
         viol = F.T @ (B_int.T.conj() @ x_uncoupled)
         return float(np.max(np.abs(viol)))
 
+    def _typed(self) -> str:
+        ref = self._solver_ref
+        if ref is None:                       # a netlist's
+            return 'proj.fds.foms.roms.concat'
+        from cavsim3d.rom.reduction import ModelOrderReduction
+        return typed_of(ref) + ('.concat' if isinstance(ref, ModelOrderReduction)
+                                else '.foms.concat')
+
+    def _subject(self) -> str:
+        root = getattr(self, '_project_root', None)
+        return subject_of(self._solver_ref) or (Path(root).name if root else '')
+
+    def _not_solved(self) -> Exception:
+        return self._need("The joined model is not solved yet",
+                          f"{self._typed()}.solve(fmin=..., fmax=..., nsamples=...)",
+                          error=ValueError)
+
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        solved = self.frequencies is not None and self._Z_matrix is not None
+        operator = self.A_coupled is not None and self.A_coupled.size > 0
+        beam = solved and self.has_beam
+        whole = self.mesh is not None
+        return {'read': (('Z_dict', 'S_dict', 'frequencies') if solved else ())
+                + ('port_map()',) + (BEAM_READ if beam else ()),
+                'plot': (('plot_s()', 'plot_z()') if solved else ())
+                + (('plot_field()',) if solved and whole else ())
+                + (('plot_eigenmode()',) if operator else ()) + (BEAM_PLOT if beam else ()),
+                'modes': ('get_resonant_frequencies()', 'get_external_q()',
+                          'get_figures_of_merit()') if operator else (),
+                'next': ('solve()', 'reduce()') if operator else ()}
+
+    def _model_rows(self) -> List[Item]:
+        names: Dict[str, int] = {}
+        for s in getattr(self, 'structures', None) or []:
+            base = getattr(s, 'base_domain', s.domain)
+            names[base] = names.get(base, 0) + 1
+        parts = ', '.join(n if c == 1 else f"{n} \u00d7{c}" for n, c in names.items()) \
+            or ', '.join(map(str, self.domains))
+        rows = [Item('parts', aside=parts),
+                Item('ports', aside=' · '.join(t for t in (', '.join(self.ports),
+                                                           modes_text(self._n_external)) if t))]
+        if self.A_coupled is not None and self.A_coupled.size:
+            rows.append(Item('unknowns', aside=f"{self.A_coupled.shape[0]:,}"))
+        return rows
+
+    def _view_message(self) -> pr.Message:
+        items = self._model_rows()
+        band = getattr(self, '_training_band', None)
+        if band is not None:
+            items.append(Item('valid', aside=f"{band[0]:.5g} to {band[1]:.5g} GHz, the band the "
+                                             f"parts were reduced over"))
+        solved = self.frequencies is not None
+        items.append(Item('results', aside=sweep_text(self.frequencies) if solved
+                          else 'none yet'))
+        return self._view(self._TITLE, items=items, hint='' if solved else
+                          f"Run `{self._typed()}.solve(fmin=..., fmax=..., nsamples=...)`.")
+
     def print_info(self) -> None:
-        """Print unified system information."""
-        pr.info("\n" + "=" * 60)
-        pr.info("Unified Concatenated System")
-        pr.info("=" * 60)
+        """Print what the joined model holds."""
+        pr.show(self._view_message())
 
-        pr.info(f"\nComponent structures ({self.n_structures}):")
-        for i, s in enumerate(self.structures):
-            recon = "✓" if s.can_reconstruct() else "✗"
-            pr.info(f"  [{i}] {s.domain}: r={s.r}, n_full={s.n_full}, ports={s.ports} [recon:{recon}]")
-
-        if self.connections:
-            pr.info(f"\nInternal connections ({len(self.connections)}):")
-            for (sA, pA), (sB, pB) in self.connections:
-                pr.info(f"  structure[{sA}].{pA} <-> structure[{sB}].{pB}")
-
-        dims = self.get_coupled_dimensions()
-        pr.debug("\nUnified system dimensions:")
-        pr.debug(f"  Total uncoupled DOFs: {dims['total_uncoupled_dofs']}")
-        pr.debug(f"  Coupled DOFs: {dims['coupled_dofs']}")
-        pr.debug(f"  External port-modes: {dims['n_external_port_modes']}")
-        pr.debug(f"  Internal port-modes: {dims['n_internal_port_modes']}")
-
-        pr.info(f"\nExternal ports: {self.ports}")
-
-        recon_ready = self.can_reconstruct()
-        pr.debug(f"\nField reconstruction: {'Ready' if recon_ready else 'Not available'}")
-        if not recon_ready:
-            info = self.get_reconstruction_info()
-            if not info['has_mesh']:
-                pr.debug("  - Missing: mesh")
-            if not info['has_fes']:
-                pr.debug("  - Missing: global fes")
-            if not info['has_snapshots']:
-                pr.debug("  - Missing: snapshots (call solve())")
-            for s_info in info['structures']:
-                if not s_info['can_reconstruct']:
-                    pr.debug(f"  - Structure {s_info['index']} ({s_info['domain']}): "
-                          f"W={'✓' if s_info['has_W'] else '✗'}, "
-                          f"Q_L_inv={'✓' if s_info['has_Q_L_inv'] else '✗'}, "
-                          f"fes={'✓' if s_info['has_fes'] else '✗'}")
-        else:
-            if self.mesh is not None:
-                pr.debug(f"  Mesh: {self.mesh.ne} elements")
-            if self.fes is not None:
-                pr.debug(f"  FES: {self.fes.ndof} DOFs")
-
-        if self.frequencies is not None:
-            print("\nSolution:")
-            print(f"  Range: {self.frequencies[0] / 1e9:.4f} - {self.frequencies[-1] / 1e9:.4f} GHz")
-            print(f"  Samples: {len(self.frequencies)}")
-
-        print("=" * 60)
+    def __repr__(self) -> str:
+        return (f"<{type(self).__name__} of {self._subject()}: "
+                f"{plural(len(self.domains), 'part')}>")
 
 
 # =============================================================================
@@ -3270,6 +3091,8 @@ class ReducedConcatenatedSystem(ConcatenatedSystem):
 
     Created by calling reduce() on a ConcatenatedSystem after solve().
     """
+
+    _TITLE = 'Joined model, reduced further'
 
     def __init__(
         self,
@@ -3346,7 +3169,6 @@ class ReducedConcatenatedSystem(ConcatenatedSystem):
         self._domain_dofs = None
         self._interface_dofs = None
         self._interface_pairs = None
-        self._local_to_global_maps = None
 
         # Snapshot storage (populated by solve())
         self._snapshots = None
@@ -3364,33 +3186,18 @@ class ReducedConcatenatedSystem(ConcatenatedSystem):
     def reduction_level(self) -> int:
         return self._reduction_level
 
-    def print_info(self) -> None:
-        """Print reduced system information."""
-        pr.info("\n" + "=" * 60)
-        pr.info(f"Reduced Concatenated System (Level {self._reduction_level})")
-        pr.info("=" * 60)
+    def _typed(self) -> str:
+        return f'{self._parent._typed()}.rom'
 
-        pr.debug("\nReduction:")
-        pr.debug(f"  Parent coupled DOFs: {self._parent_coupled_dofs}")
-        pr.debug(f"  This level DOFs: {self.coupled_dofs}")
-        if self._parent_coupled_dofs and self._parent_coupled_dofs > 0:
-            compression = (1 - self.coupled_dofs / self._parent_coupled_dofs) * 100
-            pr.debug(f"  Compression: {compression:.1f}%")
+    def _subject(self) -> str:
+        return self._parent._subject()
 
-        pr.debug("\nSingular values (top 5):")
-        for i, sv in enumerate(self._singular_values[:5]):
-            pr.echo(f"  σ_{i} = {sv:.4e}")
-        if len(self._singular_values) > 5:
-            print(f"  ... ({len(self._singular_values)} total)")
-
-        print(f"\nField reconstruction: {'Ready' if self.can_reconstruct() else 'Not available'}")
-
-        if self.frequencies is not None:
-            print("\nSolution:")
-            print(f"  Range: {self.frequencies[0] / 1e9:.4f} - {self.frequencies[-1] / 1e9:.4f} GHz")
-            print(f"  Samples: {len(self.frequencies)}")
-
-        print("=" * 60)
+    def _model_rows(self) -> List[Item]:
+        rows = super()._model_rows()
+        if self._parent_coupled_dofs:
+            rows[-1] = Item('unknowns', aside=f"{self._parent_coupled_dofs:,} reduced to "
+                                              f"{self.coupled_dofs}")
+        return rows
 
 
 # =============================================================================
@@ -3424,7 +3231,7 @@ def reduce_concatenated_system(
     if concat.A_coupled is None:
         raise ValueError("System must be coupled first")
     if not concat.has_solution:
-        raise ValueError("No coupled solution. Call solve() first.")
+        raise concat._not_solved()
 
     r_current = concat.A_coupled.shape[0]
 
@@ -3460,9 +3267,9 @@ def reduce_concatenated_system(
     if getattr(concat, 'D_coupled', None) is not None:
         D_reduced = W_r.T @ concat.D_coupled @ W_r
 
-    print(f"\nReduced unified system: {r_current} -> {r_new} DOFs")
-    print(f"  Compression: {100 * (1 - r_new / r_current):.1f}%")
-    print(f"  Singular value decay: {S[0]:.2e} -> {S[min(r_new, len(S) - 1)]:.2e}")
+    pr.debug(f"singular values from {S[0]:.2e} to {S[min(r_new, len(S) - 1)]:.2e}")
+    live.line('Reduction', concat._subject(),
+              f"joined model, {r_current:,} unknowns reduced to {r_new}", f"tol {tol:g}")
 
     return ReducedConcatenatedSystem(
         parent=concat,

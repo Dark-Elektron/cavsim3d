@@ -1,10 +1,10 @@
-"""The collimator in two parts: per-part FOMs joined through their S~.
+"""The collimator in two parts: per-part FOMs joined through their S~_CSC.
 
 The collimator of ``collimator_impedance.py`` is built from two ``taper``
 parts that meet in the middle of the 50 mm flat.  Glued into one mesh, the
 two solids are two domains, and ``solve(per_domain=True)`` solves each on its
 own, the face between them being a port of both.  With a beam, every part
-gets its generalised scattering matrix ``s_tilde``; ``foms.concatenate()``
+gets its CSC-BEAM matrix ``s_csc``; ``foms.concatenate()``
 joins them at the cut (CSC-BEAM, T. Flisgen et al., PRAB 23, 034601 (2020)):
 the waves leaving one face enter the other, the beam current is the same in
 both parts and their beam voltages add.  No full-order matrices are built,
@@ -47,7 +47,7 @@ def main(fmin=0.1, fmax=1.1, nsamples=6, order=3, maxh=0.035, nportmodes=3, show
     parts.fds.solve(**cfg, per_domain=True, global_method=None)
     for fom in parts.fds.foms:                          # each part on its own
         print(f"part {fom.domain}: Z_par = {np.round(fom.beam_impedance()[:2], 3)} ...")
-    joined = parts.fds.foms.concatenate()               # S~ joined at the cut
+    joined = parts.fds.foms.concatenate()               # S~_CSC joined at the cut
     z_join = joined.beam_impedance()
 
     whole = build("collimator_whole", maxh)
@@ -67,7 +67,7 @@ def main(fmin=0.1, fmax=1.1, nsamples=6, order=3, maxh=0.035, nportmodes=3, show
                                                     alpha=0.4)
         joined.plot_beam_impedance(ax=ax, label="parts joined", marker="o",
                                    linestyle="none")
-        ax.set_title("Collimator: two parts joined through S~ vs one piece")
+        ax.set_title("Collimator: two parts joined vs one piece")
         plt.show()
     return parts, whole
 

@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 if TYPE_CHECKING:
     from typing import Dict, List, Optional, Tuple, Union, Literal
     import matplotlib.pyplot as plt
@@ -17,7 +17,8 @@ from cavsim3d.solvers.eigen_mixin import FDSEigenMixin
 from cavsim3d.utils.io_utils import deep_diff, strip_keys, check_source_files
 from ngsolve import (
     HCurl, BilinearForm, LinearForm, GridFunction, InnerProduct, TaskManager,
-    curl, dx, ds, BoundaryFromVolumeCF, CoefficientFunction, Norm, preconditioners,
+    curl, dx, ds, BoundaryFromVolumeCF, CoefficientFunction, Norm, Parameter,
+    preconditioners, __version__ as _ngsolve_version,
 )
 from ngsolve.webgui import Draw
 from ngsolve.krylovspace import GMResSolver, CGSolver
@@ -32,15 +33,52 @@ from cavsim3d.utils.names import is_port_name, region_pattern
 from cavsim3d.solvers.options import (FOM_SOLVE_OPTIONS, check_solve_options,
                                       validate_sweep)
 import cavsim3d.utils.printing as pr
+from cavsim3d.utils import progress as live
+from cavsim3d.utils.printing import Item, listed, plural
+from cavsim3d.utils.views import (SOLVE, SweepResults, caption, modes_text, shape_text,
+                                  sweep_text)
 from cavsim3d.geometry.base import _display_webgui_fallback
 
-# PARDISO ships with MKL, which the macOS ngsolve wheels do not link, so a
-# fallback is needed there. UMFPACK is NOT it: it aborts with "Numeric
-# factorization failed" on the near-singular A(w) of an open structure (the
-# microstrip qTEM port), where PARDISO survives by perturbing tiny pivots.
+# PARDISO comes from MKL, which is not installed on macOS (the mkl package is a
+# dependency elsewhere), so a fallback is needed there. UMFPACK is NOT it: it
+# aborts with "Numeric factorization failed" on the near-singular A(w) of an
+# open structure (the microstrip qTEM port), where PARDISO survives by
+# perturbing tiny pivots.
 # sparsecholesky is NGSolve's built-in LDL^T -- always compiled into the wheel,
 # no external dependency -- and factors those systems fine.
 _DIRECT_SOLVER = "sparsecholesky" if platform.system() == "Darwin" else "pardiso"
+
+_NGSOLVE_VERSION = tuple(int(x) for x in re.findall(r"\d+", _ngsolve_version)[:3])
+#: PARDISO takes options (Inverse(flags=...)) from NGSolve 6.2.2608 on
+_PARDISO_OPTIONS = _DIRECT_SOLVER == "pardiso" and _NGSOLVE_VERSION >= (6, 2, 2608)
+
+# PARDISO options: METIS ordering instead of minimum degree, and MKL's default
+# refinement (two steps, only after perturbed pivots, as 6.2.2506 ran) instead
+# of NGSolve's up to 16.  Measured on a 182k-unknown guide (order 2, first
+# kind, 4 right-hand sides, 12 threads), with symmetric storage
+# (_store_symmetric) and the factorisation updated in place (_update_in_place):
+# 1.5 s and 1.1 GB per sample for a real A(w), 2.1 s and 1.7 GB for a complex
+# one; NGSolve 6.2.2608's defaults took 5.1 s and 9.3 s, 6.2.2506 3.3 s and 8.7
+# s with 1.9 GB and 3.3 GB.  Residuals 1e-13 throughout.
+_PARDISO_FLAGS = {"ordering": "metis", "refinement": 0}
+
+
+def _factorise(mat, freedofs):
+    """Direct factorisation of ``mat`` on ``freedofs`` with ``_DIRECT_SOLVER``."""
+    if _PARDISO_OPTIONS:
+        return mat.Inverse(freedofs=freedofs, inverse="pardiso", flags=_PARDISO_FLAGS)
+    return mat.Inverse(freedofs=freedofs, inverse=_DIRECT_SOLVER)
+
+
+def _update_in_place(inv) -> bool:
+    """Refactorise ``inv`` for its re-assembled matrix, keeping the ordering and
+    the symbolic factorisation (PARDISO in NGSolve >= 6.2.2607: a quarter to two
+    fifths of the factorisation time measured).  False if the solver cannot."""
+    try:
+        inv.Update()
+        return True
+    except Exception:              # "Update not overloaded"
+        return False
 
 
 def _available_memory() -> Optional[float]:
@@ -53,28 +91,34 @@ def _available_memory() -> Optional[float]:
 
 
 def direct_memory_estimate(n_free: int, nnz: int, complex_: bool = True,
-                           symmetric: bool = False, inverse: str = "pardiso") -> float:
+                           symmetric: bool = True, inverse: str = "pardiso") -> float:
     """Bytes a sparse direct factorisation of A(w) is expected to take at its peak.
 
-    Fitted to the peak memory of 23 PARDISO factorisations of H(curl) systems
-    on tetrahedral meshes (orders 1-3, both Nedelec kinds, real and complex,
-    2.6k to 714k free unknowns), which it matches within 12 %:
-    0.61 GB (n_free / 1e5)^1.41 (nnz / n_free / 50)^0.10, times 1.70 for a
-    complex system and 0.66 for symmetric storage.  Structured and hybrid
-    meshes fill more (up to 30 % in earlier runs), hence ``_MEMORY_SAFETY``.
-    NGSolve's sparse Cholesky peaks at about 0.55 times PARDISO.
+    Fitted to the peak memory (process peak above the assembled system) of 19
+    PARDISO factorisations as the sweep runs them -- NGSolve 6.2.2608, METIS
+    ordering, symmetric storage -- of H(curl) systems on curved tetrahedral
+    meshes: a compact cylinder and a long guide, orders 1-3, both Nedelec
+    kinds, real and complex, 133k to 884k free unknowns:
+    0.625 GB (n_free / 1e5)^1.28 (nnz / n_free / 50)^0.35, times 1.77 for a
+    complex system.  The constant is the compact geometry's, raised until no
+    measurement lay above the fit; the long guide needed 20-30 % less.  The
+    full matrix (``symmetric=False``) takes about 1.65 times as much, NGSolve's
+    sparse Cholesky 1.2-1.5 times PARDISO.  Structured and hybrid meshes fill
+    more (up to 30 % in earlier runs), hence ``_MEMORY_SAFETY``.  (The fit to
+    NGSolve 6.2.2506's minimum-degree ordering, which first-kind full matrices
+    exceeded by up to 2.6 times, is replaced.)
     """
     n = max(int(n_free), 1)
     density = max(float(nnz) / n, 1.0)
-    gb = 0.609 * (n / 1e5) ** 1.413 * (density / 50.0) ** 0.100
+    gb = 0.625 * (n / 1e5) ** 1.276 * (density / 50.0) ** 0.349
     if complex_:
-        gb *= 1.70
-    if symmetric:
-        gb *= 0.66
+        gb *= 1.77
+    if not symmetric:
+        gb *= 1.65
     return gb * 1e9 * _INVERSE_MEMORY_FACTOR.get(inverse, 1.0) * _MEMORY_SAFETY
 
 
-_INVERSE_MEMORY_FACTOR = {"pardiso": 1.0, "sparsecholesky": 0.55}
+_INVERSE_MEMORY_FACTOR = {"pardiso": 1.0, "sparsecholesky": 1.55}
 _MEMORY_SAFETY = 1.25
 
 
@@ -87,9 +131,12 @@ def _real_csr(ngmat) -> sp.csr_matrix:
     """scipy CSR copy of an assembled NGSolve matrix.
 
     K, M, C and D all have real integrands; on a complex (lossy) space NGSolve
-    still stores them as complex, with zero imaginary part.
+    still stores them as complex, with zero imaginary part.  The shape is
+    passed explicitly: NGSolve >= 6.2.2604 stores only the entries a form's
+    integrators touch, so a boundary form has empty trailing columns that
+    scipy would otherwise drop.
     """
-    m = sp.csr_matrix(ngmat.CSR()).copy()
+    m = sp.csr_matrix(ngmat.CSR(), shape=(ngmat.height, ngmat.width)).copy()
     if np.iscomplexobj(m.data):
         m = sp.csr_matrix(m.real)
     return m
@@ -327,8 +374,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             else:
                 self._attach_port_media(self.port_solver)
 
-            # Print structure info
-            self._print_structure_info()
+            pr.info(f"{self._mesh.ne:,} elements, {plural(self.n_domains, 'domain')}, "
+                    f"{plural(self._n_ports, 'port')}: {listed(self._ports)}")
         else:
             self.domains = []
             self._ports = []
@@ -406,7 +453,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 )
                 self._fes[domain] = fes
             except Exception as e:
-                warnings.warn(f"Could not reconstruct FES for domain '{domain}': {e}")
+                pr.warning("Could not rebuild the finite element space of a domain",
+                           context=(self._subject(), domain), exc=e)
 
     def _validate_boundary_conditions(self) -> None:
         """
@@ -424,47 +472,43 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         unique_boundaries = sorted(set(b for b in boundaries if b))
         not_ports = sorted({b for b in boundaries
                             if b and 'port' in b.lower() and not is_port_name(b)})
+        found = Item('boundaries', ', '.join(unique_boundaries) or 'none')
         if not_ports:
-            warnings.warn(
-                f"\n  Boundaries {not_ports} contain 'port' but are not ports: a "
-                f"port's name starts with 'port' (e.g. 'port1', or 'port1_air' for "
-                f"one face of a composite port).",
-                UserWarning,
-                stacklevel=2,
-            )
+            pr.warning(
+                f"{listed(not_ports)} will not be {'a port' if len(not_ports) == 1 else 'ports'}",
+                context=self._subject(),
+                hint="The name of a port starts with 'port': 'port1', or 'port1_air' for one "
+                     "face of a port made of several.")
 
         if not ports:
-            warnings.warn(
-                f"\n  No port boundaries detected in mesh.\n"
-                f"  Boundaries found: {unique_boundaries or '(none)'}\n"
-                f"  The solver requires at least one port to compute "
-                f"Z/S parameters.\n"
-                f"  Fix: call geo.define_ports(zmin=True, zmax=True) "
-                f"before generate_mesh().",
-                UserWarning,
-                stacklevel=2,
-            )
+            pr.warning(
+                "The mesh has no ports", context=self._subject(), items=[found],
+                note="A solve computes the Z- and S-parameters between ports, so it needs "
+                     "one at least.",
+                hint="Call `geo.define_ports(zmin=True, zmax=True)`, then "
+                     "`geo.generate_mesh()`.")
 
         if unnamed:
-            warnings.warn(
-                f"\n  {len(unnamed)} boundary face(s) have no name and will "
-                f"NOT have PEC conditions applied.\n"
-                f"  All boundaries: {boundaries}\n"
-                f"  Fix: call geo.define_ports() or rebuild the geometry.",
-                UserWarning,
-                stacklevel=2,
-            )
+            pr.warning(
+                f"{plural(len(unnamed), 'boundary face has', 'boundary faces have')} no name",
+                context=self._subject(), items=[found],
+                note="A face without a name is not treated as a conducting wall.",
+                hint="Call `geo.define_ports()`, or build the geometry again.")
 
         if self.bc in (None, ''):
-            warnings.warn(
-                f"\n  No boundary conditions set (bc={self.bc!r}). All "
-                f"boundaries will be unconstrained (no PEC walls).\n"
-                f"  All boundaries: {unique_boundaries or '(none)'}\n"
-                f"  Fix: call geo.define_ports() to set up the geometry "
-                f"correctly, which also sets bc='default'.",
-                UserWarning,
-                stacklevel=2,
-            )
+            pr.warning(
+                "No boundary is a conducting wall", context=self._subject(),
+                items=[found, ('bc', self.bc)],
+                hint="Call `geo.define_ports()`, which also sets `bc='default'`.")
+
+    def _typed(self) -> str:
+        """How this solver is typed: ``proj.fds``, or ``fds`` without a project."""
+        return 'proj.fds' if self._project_path else 'fds'
+
+    def _subject(self) -> str:
+        """What a message about this solver names: its project, else its geometry."""
+        return (self._project_name or (Path(self._project_path).name if self._project_path
+                                       else type(self.geometry).__name__))
 
     # === BaseEMSolver abstract implementations ===
 
@@ -487,13 +531,23 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         """
         if self._fom_cache is None:
             if self._Z_matrix is None:
-                raise RuntimeError(
-                    "No global FOM results available. "
-                    "Call fds.solve() first (global_method='coupled' or 'concatenate')."
-                )
+                raise self._no_fom()
             from cavsim3d.solvers.results import build_fom_result
             self._fom_cache = build_fom_result(self, domain='global')
         return self._fom_cache
+
+    def _no_fom(self) -> Exception:
+        """Why there is no result for the whole model, and the call that makes it."""
+        typed = self._typed()
+        if self._Z_per_domain or self._foms_cache is not None or self._netlist_foms is not None:
+            parts = 'parts' if self._netlist_foms is not None else 'domains'
+            whole = ('' if self._netlist_foms is not None else
+                     f"; `{typed}.solve(..., per_domain=False)` solves the whole model as one")
+            return RuntimeError(pr.error_text(
+                f"The {parts} were solved one by one: there is no result for the whole model",
+                context=self._subject(),
+                hint=f"`{typed}.foms` holds the results of each{whole}."))
+        return self._need("No full-order results yet", SOLVE.format(fds=typed))
 
     @property
     def foms(self):
@@ -519,10 +573,11 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             # a reopened project: the sections it solved are on disk
             if self._restore_netlist_foms(asm) is not None:
                 return self._netlist_foms
-            raise RuntimeError(
-                "This geometry is an assembly netlist: call fds.solve(config=...) "
-                "first (it runs/loads each unique component's FOM), then "
-                "fds.foms.reduce(tol).concatenate().")
+            typed = self._typed()
+            raise self._need(
+                "The parts have no full-order results yet", SOLVE.format(fds=typed),
+                note=f"It solves each part once, or reads the results of an imported one; "
+                     f"`{typed}.foms.reduce(tol=1e-6).concatenate()` then joins them.")
         if self._foms_cache is None:
             self._foms_cache = build_fom_collection(self)
         return self._foms_cache
@@ -578,7 +633,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         Deprecated: use ``proj.import_project(path, name=..., mode=...)``, which
         adds the project as a part (``mode='copy'`` matches this method).
         """
-        import warnings
         warnings.warn(
             "fds.import_model() is deprecated: use proj.import_project(path, name=..., "
             "mode='copy' | 'reference'), which adds the project as a part.",
@@ -621,115 +675,117 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         are then joined with the beams by ``fds.foms.concatenate()``.
         """
         if not self._project_path:
-            raise RuntimeError(
-                "Assembly netlists must be driven from an EMProject "
-                "(proj.fds.solve()), so the flat fds/foms tree has a home.")
+            raise RuntimeError(pr.error_text(
+                "Parts that are joined through their ports need a project to be solved in",
+                hint="Create one with `proj = EMProject(name=..., base_dir=...)`, add the parts "
+                     "to it, and call `proj.fds.solve(...)`."))
         project_root = Path(self._project_path)
-        _strategy, why = asm.resolved_mesh_strategy()
-        pr.milestone(f"Mesh strategy: coupled ({why}): each unique part is solved on "
-                f"its own and the parts are joined through their port modes.")
 
         from cavsim3d.solvers import netlist_persistence as npz
         beams = self._netlist_beam_setups(asm) if self.beam_setup is not None else {}
         plan, beam_plan = self._netlist_plan(asm, cfg, beams)
-        previous = npz.read_imports(project_root)
-        saved = npz.read_sections(project_root)["sections"]
-        components: Dict[str, Dict] = {}
-        imports: Dict[str, Dict] = {}
-        live: Dict[str, Dict] = {}          # sections computed in this project
-        for key in asm._component_order:
-            entry = asm._components[key]
-            base = entry.base_name
-            if base in components:
-                continue
-            comp = entry.geometry
-            action = plan[base][1]
-            beam = beams.get(base)
-            is_import = isinstance(comp, (str, Path)) or hasattr(comp, 'project_path')
-            if (action == 'reuse' and base in saved
-                    and (not is_import or saved[base].get('derived_from'))):
-                # staged by an earlier solve with the same settings: reuse it
-                rec = dict(saved[base], kind="live")
-                if beam is None and rec.get('beam'):
-                    # the beam was removed: its results go, the port results stay
+        with live.progress('Frequency domain', self._subject()) as run:
+            previous = npz.read_imports(project_root)
+            saved = npz.read_sections(project_root)["sections"]
+            components: Dict[str, Dict] = {}
+            imports: Dict[str, Dict] = {}
+            computed: Dict[str, Dict] = {}      # sections computed in this project
+            for key in asm._component_order:
+                entry = asm._components[key]
+                base = entry.base_name
+                if base in components:
+                    continue
+                comp = entry.geometry
+                action = plan[base][1]
+                beam = beams.get(base)
+                is_import = isinstance(comp, (str, Path)) or hasattr(comp, 'project_path')
+                if (action == 'reuse' and base in saved
+                        and (not is_import or saved[base].get('derived_from'))):
+                    # staged by an earlier solve with the same settings: reuse it
+                    rec = dict(saved[base], kind="live")
+                    if beam is None and rec.get('beam'):
+                        # the beam was removed: its results go, the port results stay
+                        npz.remove_section_beam_files(project_root, base)
+                        rec['beam'] = None
+                    components[base] = computed[base] = rec
+                    continue
+                if action == 'recompute':
+                    # The imported part does not fit (or has no results): solve it
+                    # here from its geometry.  Written into THIS project only.
+                    from cavsim3d.geometry.base import BaseGeometry
+                    src = Path(getattr(comp, 'project_path', comp))
+                    geo = BaseGeometry.load_geometry(src, check_source=False)
+                    if getattr(geo, 'mesh', None) is None:
+                        geo.generate_mesh(**self._beam_mesh_kwargs())
+                    rec = self._run_section_fom(base, geo, cfg, project_root, beam=beam)
+                    rec.update(derived_from=str(src), signature=npz.project_signature(src),
+                               config=npz.section_config(cfg))
+                    components[base] = computed[base] = rec
+                    continue
+                if action == 'reduce':
+                    src = Path(getattr(comp, 'project_path', comp))
+                    mode = getattr(comp, 'mode', 'copy')
+                    if mode == 'reference':
+                        components[base] = {"kind": "imported", "mode": "reference",
+                                            "source": str(src), "reduce": True,
+                                            "fingerprint": comp.fingerprint()}
+                    else:
+                        components[base] = self._stage_imported_section(base, comp, project_root)
+                        components[base]["reduce"] = True
+                    imports[base] = components[base]
+                elif getattr(comp, 'mode', None) == 'reference':
+                    components[base] = self._reference_imported_section(base, comp)
+                    imports[base] = components[base]
+                elif is_import:
+                    src = Path(getattr(comp, 'project_path', comp))
+                    prev = previous.get(base, {})
+                    same_source = (prev.get("source")
+                                   and Path(prev["source"]).resolve() == src.resolve())
+                    if (same_source and npz.has_local_copy(project_root, base)
+                            and not (cfg.get('rerun') is True and src.exists())):
+                        # A copy is a snapshot: keep using it (the source may be gone).
+                        pr.info(f"{base}: the copy in this project is used")
+                        components[base] = {"kind": "imported", "mode": "copy",
+                                            "source": str(src), "local": True,
+                                            "fingerprint": prev.get("fingerprint")}
+                    else:
+                        components[base] = self._stage_imported_section(
+                            base, comp, project_root)
+                        if hasattr(comp, 'fingerprint'):
+                            components[base]["fingerprint"] = comp.fingerprint()
+                    imports[base] = components[base]
+                else:
+                    rec = self._run_section_fom(base, comp, cfg, project_root, beam=beam)
+                    rec.update(signature=npz.geometry_signature(comp),
+                               config=npz.section_config(cfg))
+                    components[base] = computed[base] = rec
+                    continue
+                # an imported section: its beam columns, if they are not there yet
+                if beam is None:
                     npz.remove_section_beam_files(project_root, base)
-                    rec['beam'] = None
-                components[base] = live[base] = rec
-                continue
-            if action == 'recompute':
-                # The imported part does not fit (or has no results): solve it
-                # here from its geometry.  Written into THIS project only.
-                from cavsim3d.geometry.base import BaseGeometry
-                src = Path(getattr(comp, 'project_path', comp))
-                geo = BaseGeometry.load_geometry(src, check_source=False)
-                if getattr(geo, 'mesh', None) is None:
-                    geo.generate_mesh(**self._beam_mesh_kwargs())
-                rec = self._run_section_fom(base, geo, cfg, project_root, beam=beam)
-                rec.update(derived_from=str(src), signature=npz.project_signature(src),
-                           config=npz.section_config(cfg))
-                components[base] = live[base] = rec
-                continue
-            if action == 'reduce':
-                src = Path(getattr(comp, 'project_path', comp))
-                mode = getattr(comp, 'mode', 'copy')
-                if mode == 'reference':
-                    components[base] = {"kind": "imported", "mode": "reference",
-                                        "source": str(src), "reduce": True,
-                                        "fingerprint": comp.fingerprint()}
-                else:
-                    components[base] = self._stage_imported_section(base, comp, project_root)
-                    components[base]["reduce"] = True
-                imports[base] = components[base]
-            elif getattr(comp, 'mode', None) == 'reference':
-                components[base] = self._reference_imported_section(base, comp)
-                imports[base] = components[base]
-            elif is_import:
-                src = Path(getattr(comp, 'project_path', comp))
-                prev = previous.get(base, {})
-                same_source = (prev.get("source")
-                               and Path(prev["source"]).resolve() == src.resolve())
-                if (same_source and npz.has_local_copy(project_root, base)
-                        and not (cfg.get('rerun') is True and src.exists())):
-                    # A copy is a snapshot: keep using it (the source may be gone).
-                    pr.info(f"  netlist section '{base}': using the local copy")
-                    components[base] = {"kind": "imported", "mode": "copy",
-                                        "source": str(src), "local": True,
-                                        "fingerprint": prev.get("fingerprint")}
-                else:
-                    components[base] = self._stage_imported_section(
-                        base, comp, project_root)
-                    if hasattr(comp, 'fingerprint'):
-                        components[base]["fingerprint"] = comp.fingerprint()
-                imports[base] = components[base]
-            else:
-                rec = self._run_section_fom(base, comp, cfg, project_root, beam=beam)
-                rec.update(signature=npz.geometry_signature(comp),
-                           config=npz.section_config(cfg))
-                components[base] = live[base] = rec
-                continue
-            # an imported section: its beam columns, if they are not there yet
-            if beam is None:
-                npz.remove_section_beam_files(project_root, base)
-            elif not self._imported_tilde_fits(base, comp, beam, cfg):
-                self._import_section_beam(
-                    base, Path(getattr(comp, 'project_path', comp)), beam, cfg,
-                    project_root)
-        npz.write_imports(project_root, imports)
-        npz.write_sections(project_root, cfg, live)
-        # a join of the earlier results no longer applies
-        import shutil as _shutil
-        _shutil.rmtree(project_root / "fds" / "foms" / "concat", ignore_errors=True)
+                elif not self._imported_tilde_fits(base, comp, beam, cfg):
+                    self._import_section_beam(
+                        base, Path(getattr(comp, 'project_path', comp)), beam, cfg,
+                        project_root)
+            npz.write_imports(project_root, imports)
+            npz.write_sections(project_root, cfg, computed)
+            # a join of the earlier results no longer applies
+            import shutil as _shutil
+            _shutil.rmtree(project_root / "fds" / "foms" / "concat", ignore_errors=True)
 
-        from cavsim3d.solvers.results import NetlistFOMs
-        self._netlist_foms = NetlistFOMs(asm, components, self, dict(cfg))
-        self._persist_netlist_project(cfg, project_root)
-        # every section is staged: their sweep checkpoints are spent
-        from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
-        clear_checkpoints(self._checkpoint_root())
+            from cavsim3d.solvers.results import NetlistFOMs
+            self._netlist_foms = NetlistFOMs(asm, components, self, dict(cfg))
+            self._persist_netlist_project(cfg, project_root)
+            # every section is staged: their sweep checkpoints are spent
+            from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
+            clear_checkpoints(self._checkpoint_root())
 
-        pr.milestone(f"Netlist FOM stage complete: {len(components)} unique "
-                     f"section(s) for {sum(int(e.metadata.get('n', 1)) for e in asm._components.values())} instance(s)"
-                     + (" with the beam: join them with fds.foms.concatenate()" if beams else ""))
+            copies = sum(int(e.metadata.get('n', 1)) for e in asm._components.values())
+            reused = sum(plan[b][1] == 'reuse' for b in components)
+            run.summary(plural(len(components), "part"),
+                        f"{copies} in the chain" if copies != len(components) else "",
+                        f"{reused} reused" if reused else "",
+                        "with the beam" if beams else "")
         return {"netlist_sections": list(components.keys())}
 
     def _netlist_beam_setups(self, asm) -> Dict:
@@ -809,7 +865,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         return out
 
     def _netlist_plan(self, asm, cfg: Dict, beams: Optional[Dict] = None):
-        """Decide, print and (if needed) gate what each unique part needs.
+        """Decide, show and (if needed) gate what each unique part needs.
 
         Returns ``(plan, beam_plan)``.  ``plan[base] = (kind, action, reason)``
         with action one of ``compute`` (a geometry part: full-order solve),
@@ -870,7 +926,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             else:
                 plan[base] = ("geometry", "compute",
                               f"full-order solve, {cfg.get('nsamples')} samples{with_beam}")
-        width = max(len(b) for b in plan)
         # With a beam the parts are joined at the full-order level: an imported
         # part's full-order results are used as they are ('reduce' only tells a
         # later foms.reduce() to reduce them)
@@ -879,16 +934,19 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                                     "its full-order results")
                      if b in beam_plan else reason)
                  for b, (_k, a, reason) in plan.items()}
-        lines = ["Solve plan:"] + [
-            f"  {b:<{width}}  {kind:<20} {shown[b][0]:<9} {shown[b][1]}"
-            for b, (kind, _a, _r) in plan.items()]
-        pr.milestone("\n".join(lines))
+        items = [Item(b, shown[b][0], aside=f"{kind} · {shown[b][1]}")
+                 for b, (kind, _a, _r) in plan.items()]
+        _strategy, why = asm.resolved_mesh_strategy()
         redo = [b for b, (_k, a, _r) in plan.items() if a == 'recompute']
         if redo and cfg.get('rerun') is not True and not is_interactive():
-            raise RuntimeError(
-                "\n".join(lines) + f"\nImported part(s) {redo} need a full-order "
-                "solve in this project. Pass rerun=True to run it (non-interactive "
-                "session).")
+            raise RuntimeError(pr.error_text(
+                f"{plural(len(redo), 'imported part needs', 'imported parts need')} a "
+                f"full-order solve in this project", context=(self._subject(), *redo),
+                items=items, note="Nobody can be asked in this session, so nothing was run.",
+                hint="Pass `rerun=True` to run it."))
+        pr.notice("Solve plan", context=(self._subject(), why), items=items,
+                  note="Each part is solved once, on its own; the parts are joined through "
+                       "their port modes.")
         return plan, beam_plan
 
     def _staged_section_fits(self, base: str, record: Optional[Dict], cfg: Dict,
@@ -1015,7 +1073,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 f"Referenced part '{base}': project not found at {src}. Restore it, "
                 "or point the part at its new location "
                 "(proj.import_project(new_path, name=...) replaces the part).")
-        pr.info(f"  netlist section '{base}': referenced from {src}")
+        pr.info(f"{base}: read in place from {src}")
         return {"kind": "imported", "mode": "reference", "source": str(src),
                 "fingerprint": comp.fingerprint()}
 
@@ -1030,7 +1088,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 f"Imported section '{base}': project folder not found: {src}. "
                 "Restore it or re-import.")
         npz.stage_fom(src, base, project_root)
-        pr.info(f"  netlist section '{base}': imported (copied) from {src}")
+        pr.info(f"{base}: copied from {src}")
         return {"kind": "imported", "mode": "copy", "source": str(src)}
 
     def _plan_imported_beam(self, base: str, comp, cfg: Dict, beam) -> Tuple[str, str]:
@@ -1107,11 +1165,12 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             fds._project_ref = None
             fds.beam_setup = beam
             fds._checkpoint_dir = Path(project_root) / "fds" / "checkpoint" / "sections" / base
-            pr.milestone(f"Section '{base}': beam columns")
-            fds._solve_beam_only(cfg.get('store_snapshots', True),
-                                 cfg.get('solver_type', 'auto'),
-                                 fds._merge_iterative_opts(cfg.get('iterative_opts')),
-                                 True, persist=False)
+            with live.progress('Frequency domain', base) as run:
+                fds._solve_beam_only(cfg.get('store_snapshots', True),
+                                     cfg.get('solver_type', 'auto'),
+                                     fds._merge_iterative_opts(cfg.get('iterative_opts')),
+                                     True, persist=False)
+                run.summary(sweep_text(fds.frequencies), "the beam only")
             if len(fds._beam_tilde) != 1:
                 raise ValueError(f"Imported part '{base}' ({src}) is a multi-solid project: "
                                  "import its solids one by one.")
@@ -1145,8 +1204,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             # netlist solve resumes the section instead of starting it over
             sub.fds._checkpoint_dir = (Path(project_root) / "fds" / "checkpoint"
                                        / "sections" / base)
-            pr.milestone(f"Section '{base}': full-order solve"
-                         + (" with the beam" if beam is not None else ""))
             sub.fds.solve(config=dict(cfg))
             sub.save()
             npz.stage_fom(work / base, base, project_root)
@@ -1167,7 +1224,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             try:
                 self._project_ref.save()
             except Exception as e:
-                pr.warning(f"Could not fully save module project: {e}")
+                pr.warning("Could not save the whole project", context=self._subject(), exc=e)
 
     @property
     def fes(self):
@@ -1225,26 +1282,24 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             return
         asked = getattr(self.geometry, 'curve_order_requested', None)
         if asked is not None and asked >= self.BEAM_MIN_CURVE_ORDER:
-            advice = (f"Curving to order {asked} failed on this geometry's CAD edges, so "
-                      "the beam results carry that error; a healed or simplified CAD "
-                      "model may curve further.")
+            advice = (f"Curving to order {asked} failed on the edges of this CAD model; a "
+                      "healed or simplified model may curve further.")
         else:
-            advice = (f"Mesh with generate_mesh(curve_order={self.BEAM_MIN_CURVE_ORDER}) "
-                      "for beam results.")
+            advice = f"Mesh with `generate_mesh(curve_order={self.BEAM_MIN_CURVE_ORDER})`."
         pr.warning(
-            f"The beam runs past curved walls that the mesh follows to curve order "
-            f"{order}: the beam impedance is sensitive to the wall's facets (errors of "
-            f"a few per cent). {advice}")
+            f"The beam runs past curved walls that the mesh follows only to order {order}",
+            context=self._subject(),
+            note="The beam impedance is sensitive to the facets of the walls: errors of a "
+                 "few per cent.", hint=advice)
 
     def _beam_affine(self, beam) -> None:
-        """Beam data for reduced models (docs/theory/beam_reduction.md §10.4):
+        """Beam data for reduced models (docs/theory/beam_reduction.md §12.4):
         the phase integrals at the interpolation frequencies of the sweep's band.
         Only a sweep that keeps its field snapshots can be reduced."""
         t0 = time.time()
         beam.affine = beam.affine_data(self.frequencies)
-        pr.info(f"  Beam data for reduced models ({beam.key}): "
-                f"{len(beam.affine['nodes'])} interpolation frequencies "
-                f"({time.time() - t0:.1f} s)")
+        pr.info(f"beam data for reduced models: {len(beam.affine['nodes'])} interpolation "
+                f"frequencies · {live.format_duration(time.time() - t0)}")
 
     def _make_beam_system(self, key: str, fes, B: np.ndarray, excitation_keys,
                           region_materials: Optional[List[str]] = None):
@@ -1262,8 +1317,9 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         t0 = time.time()
         system = BeamSystem(self, key, fes, B, columns, setup, materials, region_materials)
         crossed = [f.port for f in system.faces if any(f.crossed)]
-        pr.info(f"  Beam data ({key}): {system.n_sources} beam(s), {system.n_paths} path(s), "
-                f"crossing {crossed or 'no port face'} ({time.time() - t0:.1f} s)")
+        pr.info(f"{plural(system.n_sources, 'beam')} on {plural(system.n_paths, 'path')}, "
+                f"crossing {listed(crossed) or 'no port face'} · "
+                f"{live.format_duration(time.time() - t0)}")
         self._beam_systems[key] = system
         return system
 
@@ -1593,10 +1649,11 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             pr.info(f"Saved S/Z re-referred: the TE/TM modes {sorted(legacy)} of coaxial "
                     f"ports now use their own wave impedance, not the TEM line impedance.")
         if legacy and (self._Z_per_domain or self._foms_cache is not None):
-            warnings.warn(
-                f"The saved per-domain S/Z refer the TE/TM modes {sorted(legacy)} of "
-                f"coaxial ports to the TEM line impedance. Solve again with rerun=True "
-                f"to refer them to their own wave impedance.", UserWarning, stacklevel=3)
+            pr.warning("The saved S and Z of the domains use an older reference impedance",
+                       context=self._subject(),
+                       note=f"The TE/TM modes {sorted(legacy)} of the coaxial ports refer to "
+                            "the TEM line impedance, not to their own wave impedance.",
+                       hint="`proj.fds.solve(..., rerun=True)` refers them to their own.")
             return
         self._z_reference = self.Z_REFERENCE_VERSION
 
@@ -1722,38 +1779,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
 
         return mapping
 
-    def _print_structure_info(self) -> None:
-        """Print detected structure information."""
-        print("\n" + "=" * 60)
-        print("Structure Topology")
-        print("=" * 60)
-        stype = 'Compound' if self.is_compound else 'Single'
-        print(f"  Type: {stype} structure")
-        print(f"  Domains ({self.n_domains}): {self.domains}")
-        print(f"  Ports ({self._n_ports}): {self._ports}")
-
-        # Mesh statistics
-        if self.mesh is not None:
-            ne = self.mesh.ne  # number of volume elements (tetrahedra)
-            print(f"  Mesh elements: {ne}")
-
-        if self.is_compound:
-            print(f"  External Ports ({len(self._external_ports)}): {self._external_ports}")
-            print(f"  Internal Ports ({len(self._internal_ports)}): {self._internal_ports}")
-            print("\n  Domain-Port Mapping:")
-            for domain, ports in self.domain_port_map.items():
-                port_types = []
-                for p in ports:
-                    if p in self._external_ports:
-                        if p == self._ports[0]:
-                            port_types.append(f"{p} (input)")
-                        else:
-                            port_types.append(f"{p} (output)")
-                    else:
-                        port_types.append(f"{p} (internal)")
-                print(f"    {domain}: {port_types}")
-        print("=" * 60)
-
     # === Matrix assembly ===
 
     def assemble_matrices(
@@ -1790,66 +1815,75 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         dict
             Dictionary summarizing assembled matrices
         """
-        pr.running("\n" + "=" * 60)
-        pr.running("Assembling Matrices...")
-        pr.running("=" * 60)
+        with live.progress('Frequency domain', self._subject()) as run:
+            # For single (non-compound) structures, only global matrices are needed
+            if not self.is_compound:
+                assemble_global = True
+                assemble_per_domain = False
 
-        # For single (non-compound) structures, only global matrices are needed
-        if not self.is_compound:
-            assemble_global = True
-            assemble_per_domain = False
+            # Solve port eigenmodes if missing or if the solver is blank
+            needs_port_solve = (self.port_modes is None)
+            if not needs_port_solve and self.port_solver is not None:
+                 # Check if the solver actually has the data for the modes we need
+                 if not self.port_solver.port_cutoff_kc:
+                     needs_port_solve = True
 
-        # Solve port eigenmodes if missing or if the solver is blank
-        needs_port_solve = (self.port_modes is None)
-        if not needs_port_solve and self.port_solver is not None:
-             # Check if the solver actually has the data for the modes we need
-             if not self.port_solver.port_cutoff_kc:
-                 needs_port_solve = True
+            if needs_port_solve:
+                if self.port_solver is None:
+                    self.port_solver = self._new_port_solver()
+                # New port modes -> every B built from the old ones is stale.
+                self._per_domain_matrices_assembled = False
+                self._global_matrices_assembled = False
 
-        if needs_port_solve:
-            if self.port_solver is None:
-                self.port_solver = self._new_port_solver()
-            # New port modes -> every B built from the old ones is stale.
-            self._per_domain_matrices_assembled = False
-            self._global_matrices_assembled = False
+                qtem_kwargs = self._build_qtem_solve_kwargs()
+                self.port_modes, self.port_basis = self.port_solver.solve(
+                    nmodes=nportmodes,
+                    internal_ports=self._internal_ports if self.is_compound else [],
+                    **qtem_kwargs,
+                )
+                # Record the per-port mode specification.  Keep the scalar
+                # _n_modes_per_port for the uniform case (back-compat); for a
+                # per-port dict store the spec and derive a scalar fallback.
+                self._nportmodes_spec = nportmodes
+                if isinstance(nportmodes, (list, tuple)):
+                    counts = [int(n) for n in nportmodes]
+                    self._n_modes_per_port = max(counts) if counts else 1
+                elif isinstance(nportmodes, dict):
+                    counts = [len(m) for m in self.port_modes.values()] or [1]
+                    self._n_modes_per_port = max(counts)
+                else:
+                    self._n_modes_per_port = nportmodes
+                # Record the fmax the (qTEM) port modes were solved at, so a later
+                # solve over a different band re-solves them (see _ensure_matrices_assembled).
+                self._port_modes_fmax = (float(np.max(self.frequencies))
+                                         if self.frequencies is not None
+                                         and len(self.frequencies) else None)
 
-            pr.running("Solving port eigenmodes...")
-            qtem_kwargs = self._build_qtem_solve_kwargs()
-            self.port_modes, self.port_basis = self.port_solver.solve(
-                nmodes=nportmodes,
-                internal_ports=self._internal_ports if self.is_compound else [],
-                **qtem_kwargs,
-            )
-            # Record the per-port mode specification.  Keep the scalar
-            # _n_modes_per_port for the uniform case (back-compat); for a
-            # per-port dict store the spec and derive a scalar fallback.
-            self._nportmodes_spec = nportmodes
-            if isinstance(nportmodes, (list, tuple)):
-                counts = [int(n) for n in nportmodes]
-                self._n_modes_per_port = max(counts) if counts else 1
-            elif isinstance(nportmodes, dict):
-                counts = [len(m) for m in self.port_modes.values()] or [1]
-                self._n_modes_per_port = max(counts)
-            else:
-                self._n_modes_per_port = nportmodes
-            # Record the fmax the (qTEM) port modes were solved at, so a later
-            # solve over a different band re-solves them (see _ensure_matrices_assembled).
-            self._port_modes_fmax = (float(np.max(self.frequencies))
-                                     if self.frequencies is not None
-                                     and len(self.frequencies) else None)
+            # Assemble per-domain matrices if requested
+            if assemble_per_domain and not self._per_domain_matrices_assembled:
+                self._assemble_per_domain_matrices()
+                self._per_domain_matrices_assembled = True
 
-        # Assemble per-domain matrices if requested
-        if assemble_per_domain and not self._per_domain_matrices_assembled:
-            self._assemble_per_domain_matrices()
-            self._per_domain_matrices_assembled = True
+            # Assemble global matrices if requested
+            if assemble_global and not self._global_matrices_assembled:
+                self._assemble_global_matrices()
+                self._global_matrices_assembled = True
 
-        # Assemble global matrices if requested
-        if assemble_global and not self._global_matrices_assembled:
-            self._assemble_global_matrices()
-            self._global_matrices_assembled = True
-
-        self._persist()
+            self._persist()
+            run.summary("matrices assembled", modes_text(self._n_port_modes()),
+                        *self._unknowns_text())
         return self._get_matrix_summary()
+
+    def _n_port_modes(self) -> int:
+        """The port modes of all ports together."""
+        return sum(len(modes) for modes in (self.port_modes or {}).values())
+
+    def _unknowns_text(self) -> List[str]:
+        """The size of what is solved, for the line a run leaves."""
+        if self._per_domain_matrices_assembled and not self._global_matrices_assembled:
+            return [f"{sum(fes.ndof for fes in self._fes.values()):,} unknowns in "
+                    f"{plural(len(self._fes), 'domain')}"]
+        return [f"{self._fes_global.ndof:,} unknowns"] if self._fes_global is not None else []
 
     def _get_domain_material(self, domain: str) -> dict:
         """Get material properties for a domain from the geometry.
@@ -1905,12 +1939,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         except Exception:
             return False
         for name in names:
-            try:
-                _e, _m, sigma, tand = self._material_props(name)
-            except ValueError:
-                raise
-            except Exception:
-                continue
+            _e, _m, sigma, tand = self._material_props(name)
             if sigma > 0 or tand > 0:
                 return True
         return False
@@ -1946,12 +1975,11 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             eps_r, mu_r, _sigma, _tand = self._material_props(name)
             eps_vals.append(eps_r)
             mu_vals.append(mu_r)
-        pr.debug(f"  Material eps_r per mesh material: {eps_vals}")
         eps_r_cf = CoefficientFunction(eps_vals)
         mu_r_cf = CoefficientFunction(mu_vals)
 
         if any(v != 1.0 for v in eps_vals) or any(v != 1.0 for v in mu_vals):
-            pr.debug(f"  Material CFs: eps_r={eps_vals}, mu_r={mu_vals}")
+            pr.debug(f"materials: eps_r {eps_vals}, mu_r {mu_vals}")
 
         return eps_r_cf, mu_r_cf
 
@@ -1970,11 +1998,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         forms are defined on the union of those materials, and each material
         contributes its own eps_r / mu_r.
         """
-        pr.debug("\n--- Assembling Per-Domain Matrices ---")
-
         for domain in self.domains:
-            pr.debug(f"\nDomain: {domain}")
-
+            live.stage(f"assembling {domain}")
             mesh_mats = self._get_domain_mesh_materials(domain)
 
             # Build definedon region (union of all mesh materials in this domain)
@@ -2003,8 +2028,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             for mm in mesh_mats:
                 eps_r, mu_r, sigma, tand = self._material_props(mm)
                 if eps_r != 1.0 or mu_r != 1.0 or sigma or tand:
-                    pr.debug(f"  {mm}: eps_r={eps_r}, mu_r={mu_r}, "
-                             f"sigma={sigma}, tan_delta={tand}")
+                    pr.debug(f"{mm}: eps_r {eps_r}, mu_r {mu_r}, "
+                             f"sigma {sigma}, tan_delta {tand}")
                 k_form += (1 / (mu0 * mu_r)) * curl(u) * curl(v) * dx(region_pattern([mm]))
                 m_form += eps0 * eps_r * u * v * dx(region_pattern([mm]))
                 if sigma:
@@ -2035,10 +2060,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             # Port basis matrix for this domain
             self._construct_domain_basis_matrix(domain, fes)
 
-            pr.debug(f"  FES ndof: {fes.ndof}")
-            pr.debug(f"  K shape: {self.K[domain].shape}, nnz: {self.K[domain].nnz}")
-            pr.debug(f"  M shape: {self.M[domain].shape}, nnz: {self.M[domain].nnz}")
-            pr.debug(f"  B shape: {self.B[domain].shape}")
+            pr.debug(f"{domain}: {fes.ndof:,} unknowns, K with {self.K[domain].nnz:,} and "
+                     f"M with {self.M[domain].nnz:,} entries, B {self.B[domain].shape}")
 
     def _assemble_global_matrices(self) -> None:
         """Assemble matrices for the full (coupled) structure.
@@ -2047,8 +2070,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         assembled as a sum of domain-specific contributions so that each
         domain can have its own eps_r / mu_r.
         """
-        pr.debug("\n--- Assembling Global Matrices (Coupled System) ---")
-
+        live.stage("assembling")
         # Create FES for entire mesh.  Losses make the system complex, so the
         # space must be complex too.
         self._fes_global = HCurl(
@@ -2090,10 +2112,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         # Port basis matrix for external ports
         self._construct_global_basis_matrix(fes)
 
-        pr.debug(f"  Global FES ndof: {fes.ndof}")
-        pr.debug(f"  K_global shape: {self.K_global.shape}, nnz: {self.K_global.nnz}")
-        pr.debug(f"  M_global shape: {self.M_global.shape}, nnz: {self.M_global.nnz}")
-        pr.debug(f"  B_global shape: {self.B_global.shape}")
+        pr.debug(f"{fes.ndof:,} unknowns, K with {self.K_global.nnz:,} and M with "
+                 f"{self.M_global.nnz:,} entries, B {self.B_global.shape}")
 
     def _construct_domain_basis_matrix(self, domain: str, fes: HCurl) -> None:
         """
@@ -2211,24 +2231,31 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         whenever it fits in ``AUTO_MEMORY_SHARE`` of the free memory; otherwise
         the sweep runs iteratively.  ``nnz`` is the number of entries of the
         system matrix (that of K).  Without a memory reading the choice falls
-        back to ``AUTO_DOF_THRESHOLD`` unknowns.
+        back to ``AUTO_DOF_THRESHOLD`` unknowns.  Why the iterative solver was
+        chosen goes into the line of the sweep (``_why_iterative``).
         """
+        self._why_iterative = ''
         if solver_type != 'auto':
             return solver_type
         ndof = fes.ndof if fes is not None else 0
         free = _available_memory()
         if free is None or nnz is None:
             chosen = 'iterative' if ndof > self.AUTO_DOF_THRESHOLD else 'direct'
-            pr.echo(f"  Auto solver: {ndof} unknowns -> '{chosen}' "
-                    f"(threshold: {self.AUTO_DOF_THRESHOLD})")
+            limit = f"{self.AUTO_DOF_THRESHOLD:,} unknowns, free memory unknown"
+            pr.info(f"{chosen} solver: {ndof:,} unknowns (the limit is {limit})")
+            if chosen == 'iterative':
+                self._why_iterative = f"more than {limit}"
             return chosen
         n_free = int(sum(fes.FreeDofs()))
         need = direct_memory_estimate(
             n_free, nnz, complex_=fes.is_complex,
             symmetric=self._store_symmetric('direct'), inverse=_DIRECT_SOLVER)
         chosen = 'direct' if need <= self.AUTO_MEMORY_SHARE * free else 'iterative'
-        pr.echo(f"  Auto solver: {ndof} unknowns, a factorisation needs about "
-                f"{need / 1e9:.1f} GB of {free / 1e9:.1f} GB free -> '{chosen}'")
+        memory = (f"a factorisation needs about {need / 1e9:.1f} GB of "
+                  f"{free / 1e9:.1f} GB free")
+        pr.info(f"{chosen} solver: {ndof:,} unknowns, {memory}")
+        if chosen == 'iterative':
+            self._why_iterative = memory
         return chosen
 
     def _merge_iterative_opts(self, user_opts: Optional[Dict]) -> Dict:
@@ -2240,13 +2267,19 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         if opts['method'] not in self.ITERATIVE_METHODS:
             raise ValueError(f"iterative_opts['method'] must be one of "
                              f"{list(self.ITERATIVE_METHODS)}, got {opts['method']!r}")
+        if str(opts['precond']).lower() == 'hcurlamg':
+            # measured with NGSolve 6.2.2506 and 6.2.2608, alone and as BDDC's
+            # coarse solver
+            raise ValueError(
+                "iterative_opts['precond'] = 'hcurlamg' is not available: NGSolve's "
+                "HCurlAMG crashes the process for elements above order 1 and does not "
+                "converge for A(w) at order 1. Use 'bddc' (the default).")
         return opts
 
     def _prepare_iterative(self, fes, opts: Dict):
         """Prepare FES for iterative solve (logging only, no mesh mutation)."""
-        pr.info(f"  Iterative mode: {opts['method'].upper()}, precond='{opts['precond']}', "
-                f"tol={opts['tol']} (relative), maxsteps={opts['maxsteps']}")
-        pr.info(f"  FES ndof: {fes.ndof}")
+        pr.info(f"{opts['method'].upper()} with preconditioner {opts['precond']!r}, "
+                f"tol {opts['tol']:g} (relative), at most {opts['maxsteps']} steps")
         return fes
 
     # === Frequency domain solve ===
@@ -2310,11 +2343,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             for d in source_diffs:
                 diffs.append(f"  {d}")
 
-        if diffs:
-            msg = "\n  Simulation configuration has changed since the results were saved:\n"
-            for d in diffs:
-                msg += f"    - {d}\n"
-            pr.info(msg)
         return diffs
 
     def _compare_current_sweep(self, fmin, fmax, nsamples,
@@ -2345,10 +2373,19 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         solved = getattr(self, '_solved_signature', None)
         if solved is not None and solved != self._material_signature():
             diffs.append("materials changed")
-        if diffs:
-            pr.info("\n  The request differs from the results in memory:\n"
-                    + "".join(f"    - {d}\n" for d in diffs))
         return diffs
+
+    @staticmethod
+    def _diff_items(diffs: List[str]) -> List[Item]:
+        """The differences of a request as the lines of a message."""
+        items: List[Item] = []
+        for diff in diffs:
+            if diff.startswith(' ') and items:
+                items[-1].children.append(Item(diff.strip()))
+            else:
+                key, _, change = diff.rstrip(':').partition(': ')
+                items.append(Item(key, change))
+        return items
 
     def _has_valid_results(self) -> bool:
         """True if this solver already holds usable sweep results."""
@@ -2374,20 +2411,16 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         """
         if self._has_valid_results():
             if diffs:
-                pr.warning("  The configuration changed, but rerun=False: "
-                           "returning the STORED results (they do not match "
-                           "the request).")
+                pr.warning("The stored results do not match this request",
+                           context=self._subject(), items=self._diff_items(diffs),
+                           note="They are returned as they are, because of `rerun=False`.",
+                           hint="Leave `rerun` out to solve again.")
             else:
-                pr.milestone("  Returning cached results. "
-                             "(Use rerun=True to force recompute)")
+                live.line('Frequency domain', self._subject(),
+                          f"stored results, {sweep_text(self.frequencies)}",
+                          "rerun=True solves again")
             return self._build_results_dict(compute_s_params, per_domain,
                                             global_method)
-        pr.debug(
-            f"  No valid results found. Forcing compute. "
-            f"(Z_coupled={self._Z_global_coupled is not None}, "
-            f"foms={self._foms_cache is not None}, "
-            f"fmin={self._loaded_config.get('fmin') if self._loaded_config else None})"
-        )
         return None
 
     def _sync_and_validate_mesh(self) -> None:
@@ -2402,8 +2435,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             # Geometries that are built without a mesh (the bodies of
             # revolution) are meshed here with their own settings if
             # generate_mesh() was never called.
-            pr.milestone(f"No mesh yet: meshing {type(geo).__name__} with maxh={geo.maxh} m "
-                         "(call generate_mesh() before solving to choose the mesh).")
+            pr.info(f"no mesh yet: made with maxh={geo.maxh} m "
+                    "(`generate_mesh()` before solving chooses the mesh)")
             geo.generate_mesh(**self._beam_mesh_kwargs())
         if self.mesh is None and self.geometry and self.geometry.mesh:
             self.mesh = self.geometry.mesh
@@ -2412,10 +2445,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 self._project_ref.mesh = self.mesh
 
         if self.mesh is None:
-            raise RuntimeError(
-                "FrequencyDomainSolver has no mesh. "
-                "Please generate a mesh using geometry.generate_mesh() before solving."
-            )
+            geo = 'proj' if self._project_path else 'geometry'
+            raise self._need("No mesh yet", f"{geo}.generate_mesh(maxh=...)")
 
         if self.port_solver is None:
             self.port_solver = self._new_port_solver()
@@ -2448,6 +2479,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         """Reject frequency sweeps the solver cannot handle; ``nsamples`` as int."""
         return validate_sweep(fmin, fmax, nsamples)
 
+    @pr.chainable
     def solve(
             self,
             fmin: float = None,
@@ -2523,7 +2555,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         # recompute automatically when anything that affects them changed;
         # True = always recompute; False = keep stored results regardless.
         rerun = cfg.get('rerun', None)
-        # None: keep the console verbosity as set (pr.set_verbosity)
+        # None: as set for the session (cavsim3d.set_verbose)
         verbose = cfg.get('verbose')
 
         # Quasi-TEM port options (microstrip / inhomogeneous cross-sections).
@@ -2562,17 +2594,12 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         self._qtem_conductor_bbnd = cfg.get('qtem_conductor_bbnd')
         self._qtem_voltage_path = cfg.get('qtem_voltage_path')
 
-        # Start file logging if project path exists
-        _file_handler = None
-        if getattr(self, '_project_path', None):
-            log_dir = Path(self._project_path) / "fds"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            self._log_path = str(log_dir / "solve.log")
-            _file_handler = pr.start_file_log(self._log_path)
+        log_path = None
+        if self._project_path:
+            log_path = Path(self._project_path) / "fds" / "solve.log"
+            self._log_path = str(log_path)
 
-        # Verbosity for this solve only
-        _prev_verbosity = pr.push_verbosity(verbose)
-        try:
+        with pr.logged(log_path, verbose):
             # --- Config comparison + rerun policy ---
             diffs = []
             if rerun is not True:
@@ -2594,125 +2621,130 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                     and self._has_valid_results()):
                 # Only the beam is new: keep the port results, add its columns
                 if self._port_snapshots_available():
-                    return self._solve_beam_only(store_snapshots, solver_type,
-                                                 self._merge_iterative_opts(iterative_opts),
-                                                 compute_s_params)
-                pr.info("  The port solutions were not stored (store_snapshots=False): "
-                        "the beam needs them, so everything is solved again.")
+                    with live.progress('Frequency domain', self._subject()) as run:
+                        results = self._solve_beam_only(
+                            store_snapshots, solver_type,
+                            self._merge_iterative_opts(iterative_opts), compute_s_params)
+                        run.summary(sweep_text(self.frequencies),
+                                    "the beam only, the port results are kept")
+                    return results
+                pr.info("the port solutions were not stored (`store_snapshots=False`): the beam "
+                        "needs them, so everything is solved again")
             recompute = rerun is True or bool(diffs)
             stored = (self._has_valid_results()
                       or (self._loaded_config or {}).get('fmin') is not None)
             if rerun is None and diffs and stored:
-                pr.milestone("  The request differs from the stored results -> "
-                             "recomputing (pass rerun=False to keep the stored ones):\n"
-                             + "".join(f"    - {d}\n" for d in diffs).rstrip())
+                pr.notice("The request differs from the stored results: solving again",
+                          context=self._subject(), items=self._diff_items(diffs),
+                          hint="`rerun=False` keeps the stored results.")
 
-            # --- Mesh synchronization and validation ---
-            self._sync_and_validate_mesh()
+            with live.progress('Frequency domain', self._subject()) as run:
+                # --- Mesh synchronization and validation ---
+                self._sync_and_validate_mesh()
 
-            if recompute:
-                # Explicitly clear ROM/Concat children of existing FOM caches
-                if self._fom_cache:
-                    self._fom_cache.clear_rom()
-                if self._foms_cache:
-                    self._foms_cache.clear_roms()
+                if recompute:
+                    # Explicitly clear ROM/Concat children of existing FOM caches
+                    if self._fom_cache:
+                        self._fom_cache.clear_rom()
+                    if self._foms_cache:
+                        self._foms_cache.clear_roms()
+                    self._clear_results()
+                if rerun is True:
+                    # a forced recompute also ignores samples of an interrupted sweep
+                    from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
+                    clear_checkpoints(self._checkpoint_root())
+
+                self._apply_order_change(order, nedelec)
+
+                self.frequencies = np.linspace(fmin, fmax, nsamples) * 1e9
+
+                # Merge iterative options with defaults
+                iter_opts = self._merge_iterative_opts(iterative_opts)
+
+                # Normalize options for single-domain structures
+                if not self.is_compound:
+                    per_domain = False
+                    global_method = 'coupled'
+
+                # Only the coupled global solve exists (or None for per-domain only)
+                if global_method is not None and global_method != 'coupled':
+                    raise ValueError(
+                        f"Unknown global_method '{global_method}'. "
+                        f"Use 'coupled' or None."
+                    )
+
+                # Validate options
+                if global_method is None and not per_domain:
+                    raise ValueError(
+                        "At least one of 'per_domain=True' or 'global_method' must be specified."
+                    )
+
+                # Ensure required matrices are assembled
+                self._ensure_matrices_assembled(per_domain, global_method, nportmodes=nportmodes)
+
+                # Clear previous results
                 self._clear_results()
-            if rerun is True:
-                # a forced recompute also ignores samples of an interrupted sweep
-                from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
-                clear_checkpoints(self._checkpoint_root())
 
-            self._apply_order_change(order, nedelec)
-
-            self.frequencies = np.linspace(fmin, fmax, nsamples) * 1e9
-
-            # Merge iterative options with defaults
-            iter_opts = self._merge_iterative_opts(iterative_opts)
-
-            # Normalize options for single-domain structures
-            if not self.is_compound:
-                per_domain = False
-                global_method = 'coupled'
-
-            # Only the coupled global solve exists (or None for per-domain only)
-            if global_method is not None and global_method != 'coupled':
-                raise ValueError(
-                    f"Unknown global_method '{global_method}'. "
-                    f"Use 'coupled' or None."
-                )
-
-            # Validate options
-            if global_method is None and not per_domain:
-                raise ValueError(
-                    "At least one of 'per_domain=True' or 'global_method' must be specified."
-                )
-
-            # Ensure required matrices are assembled
-            self._ensure_matrices_assembled(per_domain, global_method, nportmodes=nportmodes)
-
-            # Clear previous results
-            self._clear_results()
-
-            # Print solve configuration
-            self._print_solve_config(per_domain, global_method)
-
-            # Solve per-domain if requested
-            if per_domain:
-                pr.running("Per-Domain Solve")
-                self._solve_per_domain(store_snapshots,
-                                    solver_type=solver_type,
-                                    iter_opts=iter_opts)
-            else:
-                # Compute global results
-                # if global_method == 'coupled':
-                pr.running("Global Coupled Solve")
-                self._solve_global_coupled(store_snapshots,
-                                        solver_type=solver_type,
-                                        iter_opts=iter_opts)
-                self._current_global_method = 'coupled'
-
-            # Compute S-parameters from Z
-            if compute_s_params:
-                if global_method is not None:
-                    self._compute_s_from_z()
+                # Solve per-domain if requested
                 if per_domain:
-                    self._compute_per_domain_s_from_z()
-            if self._current_global_method == 'coupled':
-                # Keep the coupled caches identical to the reported result
-                # (_compute_s_from_z rescales TEM ports to the line reference).
-                self._Z_global_coupled = self._Z_matrix
-                self._S_global_coupled = self._S_matrix
-            if self._beam_raw:
-                self._compute_beam_tilde(compute_s_params)
-                self._beam_fingerprint = self.beam_setup.fingerprint()
+                    self._solve_per_domain(store_snapshots,
+                                           solver_type=solver_type,
+                                           iter_opts=iter_opts)
+                else:
+                    self._solve_global_coupled(store_snapshots,
+                                               solver_type=solver_type,
+                                               iter_opts=iter_opts)
+                    self._current_global_method = 'coupled'
 
-            self._invalidate_cache()
+                # Compute S-parameters from Z
+                if compute_s_params:
+                    if global_method is not None:
+                        self._compute_s_from_z()
+                    if per_domain:
+                        self._compute_per_domain_s_from_z()
+                if self._current_global_method == 'coupled':
+                    # Keep the coupled caches identical to the reported result
+                    # (_compute_s_from_z rescales TEM ports to the line reference).
+                    self._Z_global_coupled = self._Z_matrix
+                    self._S_global_coupled = self._S_matrix
+                if self._beam_raw:
+                    self._compute_beam_tilde(compute_s_params)
+                    self._beam_fingerprint = self.beam_setup.fingerprint()
 
-            # Record in solver history
-            self._solved_signature = self._material_signature()
-            self._solver_history.append({
-                'op': 'solve',
-                'fmin': fmin,
-                'fmax': fmax,
-                'nsamples': nsamples,
-                'solver_type': solver_type,
-                'global_method': global_method,
-                'per_domain': per_domain,
-                'timestamp': datetime.now().isoformat(),
-            })
+                self._invalidate_cache()
 
-            self._persist()
-            # the complete results are saved: the per-sample checkpoint is spent
-            # (a redirected one is cleared by its owner once it has staged them)
-            if getattr(self, '_checkpoint_dir', None) is None:
-                from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
-                clear_checkpoints(self._checkpoint_root())
+                # Record in solver history
+                self._solved_signature = self._material_signature()
+                self._solver_history.append({
+                    'op': 'solve',
+                    'fmin': fmin,
+                    'fmax': fmax,
+                    'nsamples': nsamples,
+                    'solver_type': solver_type,
+                    'global_method': global_method,
+                    'per_domain': per_domain,
+                    'timestamp': datetime.now().isoformat(),
+                })
 
-            return self._build_results_dict(compute_s_params, per_domain, global_method)
-        finally:
-            pr.pop_verbosity(_prev_verbosity)
-            if _file_handler:
-                pr.stop_file_log(_file_handler)
+                self._persist()
+                # the complete results are saved: the per-sample checkpoint is spent
+                # (a redirected one is cleared by its owner once it has staged them)
+                if getattr(self, '_checkpoint_dir', None) is None:
+                    from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
+                    clear_checkpoints(self._checkpoint_root())
+
+                run.summary(*self._solve_summary())
+                return self._build_results_dict(compute_s_params, per_domain, global_method)
+
+    def _solve_summary(self) -> List[str]:
+        """What the line of a finished solve says."""
+        size = (sum(self._fes[d].ndof for d in self._Z_per_domain if d in self._fes)
+                if self._Z_per_domain else getattr(self._fes_global, 'ndof', 0))
+        return [sweep_text(self.frequencies),
+                plural(len(self._Z_per_domain), "domain") if self._Z_per_domain else "",
+                modes_text(self._n_port_modes()),
+                f"{size:,} unknowns" if size else "",
+                "with the beam" if self._beam_tilde else ""]
 
     def _solve_per_domain(
         self,
@@ -2730,8 +2762,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
 
         for domain in self.domains:
             t_domain_start = time.time()
-            pr.info(f"\nSolving domain: {domain}")
-
             domain_ports = self.domain_port_map[domain]
             fes = self._fes[domain]
 
@@ -2740,7 +2770,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             domain_materials = [(mm, *self._material_props(mm)) for mm in mesh_mats]
 
             st = self._resolve_solver_type(solver_type, fes, nnz=_nnz(self.K.get(domain)))
-            pr.debug(f"  Solver type: {st}")
             if st == 'iterative':
                 fes = self._prepare_iterative(fes, iter_opts)
                 self._fes[domain] = fes
@@ -2777,7 +2806,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 if store_snapshots:
                     self._beam_affine(beam)
             if beam_only:
-                pr.done(f"  Beam columns of {domain}: {time.time() - t_domain_start:.2f}s")
                 continue
             Z_matrix = out['Z']
 
@@ -2792,11 +2820,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 self.snapshots[domain] = out['snapshots']
 
             t_elapsed = time.time() - t_domain_start
-            msg = f"  Completed: {len(domain_ports)} ports, {n_freqs} frequencies in {t_elapsed:.2f}s"
-            if st == 'iterative':
-                msg += f" (total iteration steps: {out['total_iters']})"
-            pr.done(f"  {msg}")
-
             from cavsim3d.utils.timing import get_timing_registry
             get_timing_registry().record(
                 f"per-domain solve [{domain}]", t_elapsed, category="FOM",
@@ -2881,7 +2904,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             if store_snapshots:
                 self._beam_affine(beam)
         if beam_only:
-            pr.done(f"  Beam columns: {time.time() - t_start:.2f}s")
             return
         self._Z_matrix = out['Z']
 
@@ -2894,11 +2916,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                                           out['times']))
 
         t_elapsed = time.time() - t_start
-        msg = f"\nCoupled solve complete: {len(target_ports)} external ports in {t_elapsed:.2f}s"
-        if st == 'iterative':
-            msg += f" (total iteration steps: {out['total_iters']})"
-        pr.done(f"  {msg}")
-
         from cavsim3d.utils.timing import get_timing_registry
         get_timing_registry().record(
             "coupled solve", t_elapsed, category="FOM",
@@ -2915,9 +2932,12 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         """Frequency sweep of one system:  A(w) x = w b  for every column b of B.
 
         ``add_operator(a_form, omega)`` adds A(w) to an empty BilinearForm on
-        ``fes``.  Per sample, one factorisation (``st='direct'``) or one
-        preconditioner (``'iterative'``) serves every column; an iterative
-        solve starts from the same column's solution at the previous sample.
+        ``fes``; ``omega`` is a number or an NGSolve ``Parameter``.  Per sample,
+        one factorisation (``st='direct'``) or one preconditioner
+        (``'iterative'``) serves every column.  The direct sweep re-assembles one
+        form with a ``Parameter`` and updates its factorisation in place; an
+        iterative solve starts from the same column's solution at the previous
+        sample.
         Samples of an interrupted sweep are read back from its checkpoint.
 
         ``beam`` (a :class:`~cavsim3d.solvers.beam.BeamSystem`, or None) adds
@@ -2939,7 +2959,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         x_dtype = complex if fes.is_complex else float
 
         # Frequency-independent right-hand sides: the columns of B
-        pr.debug(f"  Pre-assembling {n_excitations} RHS vectors...")
         template_vec = LinearForm(fes)
         with TaskManager():
             template_vec.Assemble()
@@ -2953,7 +2972,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         freedofs = fes.FreeDofs()
         free_idx = np.array([i for i in range(fes.ndof) if freedofs[i]], dtype=np.int64)
         n_free = len(free_idx)
-        pr.debug(f"  DOFs: {fes.ndof} total, {n_free} free")
+        pr.debug(f"{fes.ndof:,} unknowns, {n_free:,} of them free; "
+                 f"{plural(n_excitations, 'right-hand side')}")
 
         # Samples an interrupted solve of this same sweep already computed
         ckpt, restored = self._open_sweep_checkpoint(
@@ -2978,154 +2998,185 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             xb_prev = None     # previous sample's free parts, per beam and part
 
         total_iters = 0
+        self._stalled = 0      # Krylov solves that stopped before they converged
         iters, residuals, methods, times = [], [], [], []
         rhs_scaled = template_vec.CreateVector()
         sol_vec = template_vec.CreateVector()
 
-        batch = max(1, n_freqs // 10)
-        t_batch, n_restored = time.time(), 0
-        x_prev = None          # previous sample's solutions: Krylov start vectors
-        for kk, freq in enumerate(self.frequencies):
-            if kk % batch == 0:
-                pr.debug(f"  Frequency {kk + 1}/{n_freqs}: {freq / 1e9:.4f} GHz")
+        sym = self._store_symmetric(st)
+        if st == 'direct':
+            # one A(w) with w a Parameter: re-assembled into the same matrix,
+            # so the factorisation is updated in place from sample to sample
+            omega_p = Parameter(0.0)
+            a_form = BilinearForm(fes, symmetric=sym, symmetric_storage=sym)
+            add_operator(a_form, omega_p)
+            inv_a = None
 
-            if kk in restored and port_x is not None:
-                r = restored[kk]
-                kZ[kk], hZ[kk], zoc[kk] = r['beam_kZ'], r['beam_hZ'], r['beam_zoc']
-                if store_snapshots:
-                    beam_snaps[:, kk * n_src:(kk + 1) * n_src] = r['beam_x']
-                xb_prev = None
-                times.append(r['time'])
-                continue
-            if kk in restored:
-                r = restored[kk]
-                Z[kk] = r['Z']
-                iters.extend(r['iters'].tolist())
-                residuals.extend(r['res'].tolist())
-                methods.extend(['restored'] * n_excitations)
-                times.append(r['time'])
-                if store_snapshots:
-                    snaps[:, kk * n_excitations:(kk + 1) * n_excitations] = r['x']
-                x_prev = r['x']
-                if beam is not None:
+        with live.progress('sweep', '' if key == 'global' else key) as run:
+            run.expect(n_freqs, done=len(restored))
+            x_prev = None          # previous sample's solutions: Krylov start vectors
+            for kk, freq in enumerate(self.frequencies):
+                if kk in restored and port_x is not None:
+                    r = restored[kk]
                     kZ[kk], hZ[kk], zoc[kk] = r['beam_kZ'], r['beam_hZ'], r['beam_zoc']
                     if store_snapshots:
                         beam_snaps[:, kk * n_src:(kk + 1) * n_src] = r['beam_x']
                     xb_prev = None
-                n_restored += 1
-                if (kk + 1) % batch == 0 or kk == n_freqs - 1:
-                    self._report_batch(kk - kk % batch, kk, t_batch, iters, residuals,
-                                       n_excitations, st, iter_opts, restored=n_restored,
-                                       methods=methods)
-                    t_batch, n_restored = time.time(), 0
-                continue
+                    times.append(r['time'])
+                    continue
+                if kk in restored:
+                    r = restored[kk]
+                    Z[kk] = r['Z']
+                    iters.extend(r['iters'].tolist())
+                    residuals.extend(r['res'].tolist())
+                    methods.extend(['restored'] * n_excitations)
+                    times.append(r['time'])
+                    if store_snapshots:
+                        snaps[:, kk * n_excitations:(kk + 1) * n_excitations] = r['x']
+                    x_prev = r['x']
+                    if beam is not None:
+                        kZ[kk], hZ[kk], zoc[kk] = r['beam_kZ'], r['beam_hZ'], r['beam_zoc']
+                        if store_snapshots:
+                            beam_snaps[:, kk * n_src:(kk + 1) * n_src] = r['beam_x']
+                        xb_prev = None
+                    continue
 
-            t_freq_start = time.time()
-            omega = 2 * np.pi * freq
+                run.stage(f"{freq / 1e9:.5g} GHz")
+                t_freq_start = time.time()
+                omega = 2 * np.pi * freq
 
-            sym = self._store_symmetric(st)
-            a_form = BilinearForm(fes, symmetric=sym, symmetric_storage=sym)
-            add_operator(a_form, omega)
-            if st == 'direct':
-                with TaskManager():
-                    a_form.Assemble()
-                    inv_a = a_form.mat.Inverse(freedofs=freedofs, inverse=_DIRECT_SOLVER)
-            else:
-                precond = self._assemble_with_preconditioner(
-                    a_form, fes, iter_opts['precond'])
-
-            # All excitations of this sample with the one factorisation /
-            # preconditioner
-            x_all = np.zeros((fes.ndof, n_excitations), dtype=x_dtype)
-            if port_x is not None:
-                x_all[:] = port_x[:, kk * n_excitations:(kk + 1) * n_excitations]
-            for col in (range(n_excitations) if port_x is None else ()):
-                rhs_scaled.data = omega * rhs_base_vectors[col]
                 if st == 'direct':
-                    # forward/backward substitution only: the factorisation is reused
-                    sol_vec.data = inv_a * rhs_scaled
-                    iters.append(0)
-                    residuals.append(0.0)
-                    methods.append('direct')
+                    omega_p.Set(omega)
+                    with TaskManager():
+                        a_form.Assemble()
+                        if inv_a is None or not _update_in_place(inv_a):
+                            inv_a = None    # released before the new one is built
+                            inv_a = _factorise(a_form.mat, freedofs)
                 else:
-                    # start from the same excitation's solution at the previous
-                    # sample (fewer steps than a zero start)
-                    sol_vec, n_it, res, used = self._solve_system(
-                        fes, a_form, rhs_scaled, precond, iter_opts,
-                        None if x_prev is None else x_prev[:, col], free_idx)
-                    total_iters += n_it
-                    iters.append(n_it)
-                    residuals.append(res)
-                    methods.append(used)
-                x_all[:, col] = sol_vec.FV().NumPy()
+                    a_form = BilinearForm(fes, symmetric=sym, symmetric_storage=sym)
+                    add_operator(a_form, omega)
+                    precond = self._assemble_with_preconditioner(
+                        a_form, fes, iter_opts['precond'])
 
-            beam_x = None
-            if beam is not None:
-                # the beam columns: A x = f - A g on the free unknowns, e_s = x + g
-                beam_x = np.zeros((fes.ndof, n_src), dtype=complex)
-                xb_now = []
-                for j in range(n_src):
-                    parts = []
-                    for part, (g, f_vec) in enumerate(beam.lift_and_load(j, omega)):
-                        rhs_beam.FV().NumPy()[:] = f_vec
-                        rhs_beam.data -= a_form.mat * g.vec
-                        if st == 'direct':
-                            sol_vec.data = inv_a * rhs_beam
-                            beam_iters.append(0)
-                            beam_res.append(0.0)
-                        else:
-                            sol_vec, n_it, res, _used = self._solve_system(
-                                fes, a_form, rhs_beam, precond, iter_opts,
-                                None if xb_prev is None else xb_prev[j][part], free_idx)
-                            total_iters += n_it
-                            beam_iters.append(n_it)
-                            beam_res.append(res)
-                        x_free = sol_vec.FV().NumPy().copy()
-                        parts.append(x_free)
-                        e_part = x_free + g.vec.FV().NumPy()
-                        beam_x[:, j] += e_part if part == 0 else 1j * e_part
-                    xb_now.append(parts)
-                xb_prev = xb_now
-                for j in range(n_src):
-                    kZ[kk, :, j] = beam.port_voltages(j, omega, beam_x[:, j])
-                zoc[kk] = beam.voltages(omega, beam_x)
-                hZ[kk] = 1j * beam.voltages(omega, x_all)
+                # All excitations of this sample with the one factorisation /
+                # preconditioner
+                x_all = np.zeros((fes.ndof, n_excitations), dtype=x_dtype)
+                if port_x is not None:
+                    x_all[:] = port_x[:, kk * n_excitations:(kk + 1) * n_excitations]
+                for col in (range(n_excitations) if port_x is None else ()):
+                    rhs_scaled.data = omega * rhs_base_vectors[col]
+                    if st == 'direct':
+                        # forward/backward substitution only: the factorisation is
+                        # reused.  In a TaskManager: NGSolve >= 6.2.2608 runs PARDISO
+                        # on its threads, and on one thread outside it.
+                        with TaskManager():
+                            sol_vec.data = inv_a * rhs_scaled
+                        iters.append(0)
+                        residuals.append(0.0)
+                        methods.append('direct')
+                    else:
+                        # start from the same excitation's solution at the previous
+                        # sample (fewer steps than a zero start)
+                        sol_vec, n_it, res, used = self._solve_system(
+                            fes, a_form, rhs_scaled, precond, iter_opts,
+                            None if x_prev is None else x_prev[:, col], free_idx)
+                        total_iters += n_it
+                        iters.append(n_it)
+                        residuals.append(res)
+                        methods.append(used)
+                    x_all[:, col] = sol_vec.FV().NumPy()
+
+                beam_x = None
+                if beam is not None:
+                    # the beam columns: A x = f - A g on the free unknowns, e_s = x + g
+                    beam_x = np.zeros((fes.ndof, n_src), dtype=complex)
+                    xb_now = []
+                    for j in range(n_src):
+                        parts = []
+                        for part, (g, f_vec) in enumerate(beam.lift_and_load(j, omega)):
+                            rhs_beam.FV().NumPy()[:] = f_vec
+                            rhs_beam.data -= a_form.mat * g.vec
+                            if st == 'direct':
+                                with TaskManager():
+                                    sol_vec.data = inv_a * rhs_beam
+                                beam_iters.append(0)
+                                beam_res.append(0.0)
+                            else:
+                                sol_vec, n_it, res, _used = self._solve_system(
+                                    fes, a_form, rhs_beam, precond, iter_opts,
+                                    None if xb_prev is None else xb_prev[j][part], free_idx)
+                                total_iters += n_it
+                                beam_iters.append(n_it)
+                                beam_res.append(res)
+                            x_free = sol_vec.FV().NumPy().copy()
+                            parts.append(x_free)
+                            e_part = x_free + g.vec.FV().NumPy()
+                            beam_x[:, j] += e_part if part == 0 else 1j * e_part
+                        xb_now.append(parts)
+                    xb_prev = xb_now
+                    for j in range(n_src):
+                        kZ[kk, :, j] = beam.port_voltages(j, omega, beam_x[:, j])
+                    zoc[kk] = beam.voltages(omega, beam_x)
+                    hZ[kk] = 1j * beam.voltages(omega, x_all)
+                    if store_snapshots:
+                        beam_snaps[:, kk * n_src:(kk + 1) * n_src] = beam_x
+
+                # release this sample's preconditioner before the next one is built
+                # (otherwise both are held at once); the factorisation is updated
+                # in place, or released before it is replaced
+                precond = None
+
+                if port_x is not None:
+                    times.append(time.time() - t_freq_start)
+                    ckpt.write(kk, Z[kk], None, [], [], times[-1],
+                               extra=dict(beam_kZ=kZ[kk], beam_hZ=hZ[kk], beam_zoc=zoc[kk],
+                                          **({'beam_x': beam_x} if store_snapshots else {})))
+                    if st == 'iterative':
+                        run.outcome(self._krylov_text(beam_iters[-n_src:], beam_res[-n_src:]))
+                    run.advance()
+                    continue
+
+                # Z = j B^T X
+                Z[kk, :, :] = 1j * (B.T @ x_all)
+
                 if store_snapshots:
-                    beam_snaps[:, kk * n_src:(kk + 1) * n_src] = beam_x
+                    snaps[:, kk * n_excitations:(kk + 1) * n_excitations] = x_all
+                x_prev = x_all
 
-            # release this sample's factorization / preconditioner before the
-            # next one is built (otherwise both are held at once)
-            inv_a = precond = None
-
-            if port_x is not None:
                 times.append(time.time() - t_freq_start)
-                ckpt.write(kk, Z[kk], None, [], [], times[-1],
-                           extra=dict(beam_kZ=kZ[kk], beam_hZ=hZ[kk], beam_zoc=zoc[kk],
-                                      **({'beam_x': beam_x} if store_snapshots else {})))
-                pr.debug(f"  \tsample {kk + 1}: beam columns {times[-1]:.1f} s")
-                continue
+                extra = None
+                if beam is not None:
+                    extra = dict(beam_kZ=kZ[kk], beam_hZ=hZ[kk], beam_zoc=zoc[kk])
+                    if store_snapshots:
+                        extra['beam_x'] = beam_x
+                ckpt.write(kk, Z[kk], x_all if store_snapshots else None,
+                           iters[-n_excitations:], residuals[-n_excitations:], times[-1],
+                           extra=extra)
+                if st == 'iterative':
+                    run.outcome(self._krylov_text(iters[-n_excitations:], residuals[-n_excitations:],
+                                                  methods[-n_excitations:]))
+                run.advance()
 
-            # Z = j B^T X
-            Z[kk, :, :] = 1j * (B.T @ x_all)
+            solver = "direct solver"
+            if st == 'iterative':
+                steps = self._krylov_text(iters + (beam_iters if beam is not None else []))
+                solver = ", ".join(t for t in ("iterative solver", steps, self._why_iterative)
+                                   if t)
+            run.summary(plural(n_freqs, "frequency", "frequencies"),
+                        f"{len(restored)} kept from the interrupted sweep" if restored else "",
+                        solver, "the beam only" if port_x is not None else "")
 
-            if store_snapshots:
-                snaps[:, kk * n_excitations:(kk + 1) * n_excitations] = x_all
-            x_prev = x_all
-
-            times.append(time.time() - t_freq_start)
-            extra = None
-            if beam is not None:
-                extra = dict(beam_kZ=kZ[kk], beam_hZ=hZ[kk], beam_zoc=zoc[kk])
-                if store_snapshots:
-                    extra['beam_x'] = beam_x
-            ckpt.write(kk, Z[kk], x_all if store_snapshots else None,
-                       iters[-n_excitations:], residuals[-n_excitations:], times[-1],
-                       extra=extra)
-            if (kk + 1) % batch == 0 or kk == n_freqs - 1:
-                self._report_batch(kk - kk % batch, kk, t_batch, iters, residuals,
-                                   n_excitations, st, iter_opts, restored=n_restored,
-                                   methods=methods)
-                t_batch, n_restored = time.time(), 0
+        if self._stalled:
+            pr.warning(
+                f"{plural(self._stalled, 'solve', 'solves')} of the sweep stopped before "
+                f"reaching the tolerance",
+                context=(self._subject(), "" if key == 'global' else key),
+                items=[('tol', float(iter_opts['tol'])), ('maxsteps', iter_opts['maxsteps']),
+                       ('largest residual', float(np.max(residuals or beam_res)))],
+                note="Their samples are not converged.",
+                hint="Raise `iterative_opts={'maxsteps': ...}`, or solve with "
+                     "`solver_type='direct'`. `plot_residual(per_excitation=True)` of the "
+                     "results shows which samples they are.")
 
         out = dict(Z=Z, snapshots=snaps, iters=iters, residuals=residuals,
                    methods=methods, times=times, total_iters=total_iters)
@@ -3138,7 +3189,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         'local': lambda a: preconditioners.Local(a),
         'multigrid': lambda a: preconditioners.MultiGrid(a),
         'bddc': lambda a: preconditioners.BDDC(a),
-        'hcurlamg': lambda a: preconditioners.HCurlAMG(a),
     }
 
     def _assemble_with_preconditioner(self, a_form, fes, name: str):
@@ -3152,62 +3202,47 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         precond = None
         if name != 'direct':
             if name not in self._PRECONDITIONERS:
-                pr.warning(f"Unknown preconditioner {name!r}; using 'local'. "
-                           f"Options: {sorted(self._PRECONDITIONERS) + ['direct']}")
+                pr.warning(f"There is no preconditioner {name!r}: 'local' is used",
+                           context=self._subject(),
+                           hint="`iterative_opts={'precond': ...}` takes "
+                                + listed([repr(n) for n in (*sorted(self._PRECONDITIONERS),
+                                                            'direct')], "or") + ".")
                 name = 'local'
             precond = self._PRECONDITIONERS[name](a_form)
         with TaskManager():
             a_form.Assemble()
             if name == 'direct':
-                precond = a_form.mat.Inverse(fes.FreeDofs(), inverse=_DIRECT_SOLVER)
+                precond = _factorise(a_form.mat, fes.FreeDofs())
         return precond
 
     def _store_symmetric(self, solver_type: str) -> bool:
         """Store and factorise the (complex) symmetric A(w) as symmetric?
 
-        Measured with PARDISO on a 1.1M-unknown cavity: for second-kind
-        elements the symmetric factorisation takes about the same time with
-        half the memory; for first-kind elements it also halves the memory but
-        takes ~50 % longer, so those keep the full matrix.
+        For the direct solver: with PARDISO's METIS ordering (NGSolve >=
+        6.2.2608), for both element kinds.  Measured on a 182k-unknown guide,
+        first kind, against the full matrix: a sample took 33 % less time with
+        35 % less peak memory for a complex A(w), 13 % less time with 10 % less
+        memory for a real one.  Otherwise only for second-kind elements: with
+        minimum-degree ordering (NGSolve 6.2.2506) the symmetric factorisation
+        of first-kind elements took ~50 % longer (1.1M-unknown cavity).
         """
-        return solver_type == 'direct' and self.nedelec == 'second'
+        return solver_type == 'direct' and (_PARDISO_OPTIONS or self.nedelec == 'second')
 
     @staticmethod
-    def _report_batch(first, last, t_start, freq_iters, freq_residuals,
-                      n_excitations, solver_type, opts, restored=0, methods=None):
-        """Print the wall time of samples ``first``..``last`` (0-based).
-
-        Indented one tab deeper than the ``Frequency k/N`` line that opens the
-        batch.  For the iterative solver it adds the Krylov method and its
-        steps per solve, the largest relative residual, how many solves
-        reached ``maxsteps`` without converging and how many COCG solves were
-        finished by GMRES (``methods``, one entry per solve).  ``restored``
-        samples came from the checkpoint of an interrupted solve and are not
-        timed.
-        """
-        n = last - first + 1 - restored
-        span = f"  \tsamples {first + 1}-{last + 1}: "
-        if n == 0:
-            pr.debug(span + "read from the checkpoint")
-            return
-        dt = time.time() - t_start
-        msg = span + f"{dt:.1f} s ({dt / n:.1f} s/sample)"
-        if restored:
-            msg += f", {restored} read from the checkpoint"
-        its = np.asarray(freq_iters[first * n_excitations:(last + 1) * n_excitations])
-        res = np.asarray(freq_residuals[first * n_excitations:(last + 1) * n_excitations])
-        if solver_type == 'iterative' and its.size:
-            name = str(opts.get('method', 'gmres')).upper()
-            msg += (f", {name} {its.mean():.0f} steps/solve (max {its.max()}), "
-                    f"residual <= {res.max():.1e}")
-            stalled = int(np.sum(its >= opts['maxsteps']))
-            if stalled:
-                msg += f", {stalled} solve(s) stopped at maxsteps={opts['maxsteps']}"
-            used = (methods or [])[first * n_excitations:(last + 1) * n_excitations]
-            fallbacks = sum(m == 'cocg+gmres' for m in used)
-            if fallbacks:
-                msg += f", {fallbacks} solve(s) finished by GMRES"
-        pr.debug(msg)
+    def _krylov_text(steps, residuals=(), methods=()) -> str:
+        """Iterative solves in words: the Krylov steps each took, the largest relative
+        residual, and how many GMRES had to finish."""
+        steps = np.asarray(steps)
+        if not steps.size:
+            return ""
+        many = f" (at most {steps.max()})" if steps.max() != steps.min() else ""
+        words = [f"{steps.mean():.0f} steps per solve{many}"]
+        if len(residuals):
+            words.append(f"residual {np.max(residuals):.1e}")
+        finished = sum(m == 'cocg+gmres' for m in methods)
+        if finished:
+            words.append(f"{finished} finished by GMRES")
+        return ", ".join(words)
 
     def _checkpoint_root(self) -> Optional[Path]:
         """Folder of this solver's sweep checkpoints (None: no project).
@@ -3227,9 +3262,10 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
 
         Samples without stored solutions do not count when snapshots are
         wanted (they were written by a solve with ``store_snapshots=False``).
-        With a beam the sweep's identity includes the beam definition, and a
-        sample counts only with its beam outputs.
+        With a beam the sweep's identity includes the beam definition and the
+        sign of the beam voltage, and a sample counts only with its beam outputs.
         """
+        from cavsim3d.solvers.beam import BEAM_VOLTAGE_SIGN
         from cavsim3d.solvers.sweep_checkpoint import (SweepCheckpoint, rhs_signature,
                                                        sweep_fingerprint)
         folder = self._checkpoint_root()
@@ -3239,7 +3275,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             folder, key,
             sweep_fingerprint(self.frequencies, fes.ndof, n_free, np.shape(rhs)[1],
                               self._material_signature(),
-                              beam=beam.setup.fingerprint() if beam is not None else None),
+                              beam=(f"{beam.setup.fingerprint()} v{BEAM_VOLTAGE_SIGN:+d}"
+                                    if beam is not None else None)),
             rhs_signature(rhs))
         need = ('beam_kZ', 'beam_hZ', 'beam_zoc') if beam is not None else ()
         restored = {k: r for k, r in ckpt.load().items()
@@ -3249,8 +3286,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                     and (beam is None or not store_snapshots
                          or r.get('beam_x') is not None)}
         if restored:
-            pr.milestone(f"  Resuming an interrupted sweep ({key}): {len(restored)} of "
-                         f"{len(self.frequencies)} samples read from {ckpt.folder}")
+            pr.info(f"Resuming an interrupted sweep: {len(restored)} of "
+                    f"{len(self.frequencies)} samples read from {ckpt.folder}")
         return ckpt, restored
 
     def _solve_system(self, fes, a_form, f_vec, precond, opts: Dict, x0=None,
@@ -3320,8 +3357,11 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             with TaskManager():
                 solver.Solve(rhs=f_vec, sol=sol, initialize=False)
             iters += max(solver.iterations - 1, 0)
+            last = solver.residuals[-1] if solver.residuals else np.inf
+            if not (np.isfinite(last) and last <= solver._final_residual):
+                self._stalled += 1
         if opts['printrates']:
-            print('=' * 50)
+            pr.echo()
         with TaskManager():
             r.data = mat * sol - f_vec
 
@@ -3563,7 +3603,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         # 3. Save eigenmodes
         self.save_eigenmodes()
 
-        pr.info(f"FrequencyDomainSolver saved to {fds_path}")
+        pr.debug(f"solver saved to {fds_path}")
         return fds_path
 
     @classmethod
@@ -3670,7 +3710,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                     mor_loaded = ModelOrderReduction.load(roms_path, solver=self)
                     self._foms_cache._roms_cache = ROMCollection(_fds_ref=self, _mor_ref=mor_loaded)
             except Exception as e:
-                warnings.warn(f"Could not load FOM collection from {fom_root_compound}: {e}")
+                pr.warning("Could not load the results of the domains",
+                           context=str(fom_root_compound), exc=e)
                 
         # Load global 'fom' results (exists for single structures AND compound structures with global solve)
         if fom_root_single.exists():
@@ -3696,7 +3737,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                     from cavsim3d.rom.reduction import ModelOrderReduction
                     self._fom_cache._rom_cache = ModelOrderReduction.load(rom_path, solver=self)
             except Exception as e:
-                pr.warning(f"Could not load FOM result: {e}")
+                pr.warning("Could not load the full-order results",
+                           context=str(fom_root_single), exc=e)
 
         # ------------------------------------------------------------------
         # 2. Port modes
@@ -3741,23 +3783,15 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                             rom.port_modes = self.port_modes
             except Exception as e:
                 # NgException (vector size mismatch) or other pickle errors
-                warnings.warn(
-                    f"Could not load port modes: {e}. "
-                    f"Port modes will need to be recomputed.",
-                    UserWarning,
-                    stacklevel=2
-                )
+                pr.warning("Could not load the port modes", context=str(port_dir), exc=e,
+                           note="The next solve computes them again.")
                 self.port_solver = None
                 self.port_modes = None
                 self.port_basis = None
         
         elif port_dir.exists() and self.mesh is None:
-            warnings.warn(
-                "Port modes found but no mesh available to load them into. "
-                "Skipping port mode loading.",
-                UserWarning,
-                stacklevel=2
-            )
+            pr.warning("The saved port modes were not loaded: there is no mesh for them",
+                       context=str(port_dir))
 
         # Results saved under an older reference-impedance convention
         self._z_reference = config.get("z_reference", 1)
@@ -3788,7 +3822,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                         self.snapshots[domain] = H5Serializer.load_dataset(fh["field_snapshots"])
 
 
-        print(f"FrequencyDomainSolver state loaded from {path}")
+        pr.debug(f"solver loaded from {path}")
 
     def _clear_results(self) -> None:
         """Clear previous solve results."""
@@ -3840,8 +3874,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         the caller saves the beam results where they belong.
         """
         self._sync_and_validate_mesh()
-        pr.milestone("Beam added to solved port results: solving the beam columns only "
-                     "(the port results are kept).")
         self._beam_raw, self._beam_systems, self._beam_tilde = {}, {}, {}
         if self._Z_per_domain:
             self._solve_per_domain(store_snapshots, solver_type=solver_type,
@@ -3883,15 +3915,14 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         stored = self._beam_fingerprint
         if setup is None:
             if stored is not None or self._beam_tilde:
-                pr.info("  The beam was removed: its results are dropped "
-                        "(the port results stay).")
+                pr.info("the beam was removed: its results are dropped, the port results stay")
                 self._clear_beam_results()
                 for fom in ([self._fom_cache] if self._fom_cache is not None else []) + \
                         (list(self._foms_cache) if self._foms_cache is not None else []):
                     fom._beam = None
                 joined = getattr(self._foms_cache, '_concat_cache', None)
                 if joined is not None and getattr(joined, '_scattering_join', False):
-                    # joined through the parts' S~: meaningless without the beam
+                    # joined through the parts' S~_CSC: meaningless without the beam
                     self._foms_cache._concat_cache = None
                     if self._project_path:
                         import shutil
@@ -3997,27 +4028,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 'ports': port_records, 'fingerprints': fingerprints,
             }
             if n_f and not np.all(np.isfinite(Zt)):
-                pr.warning(f"  Beam ({key}): the generalised matrix has non-finite entries.")
-
-    def _print_solve_config(
-        self,
-        per_domain: bool,
-        global_method: Optional[str]
-    ) -> None:
-        """Print solve configuration."""
-        pr.running(f"\nFDS Solve: {self.frequencies[0]/1e9:.4f} - {self.frequencies[-1]/1e9:.4f} GHz, {len(self.frequencies)} samples")
-        pr.info("=" * 60)
-        pr.info("Frequency Domain Solve Configuration")
-        pr.info("=" * 60)
-        pr.info(f"Frequency range: {self.frequencies[0]/1e9:.4f} - {self.frequencies[-1]/1e9:.4f} GHz")
-        pr.info(f"Number of samples: {len(self.frequencies)}")
-        pr.info(f"Structure type: {'Compound' if self.is_compound else 'Single'}")
-        pr.info(f"Per-domain solve: {per_domain}")
-        pr.info(f"Global method: {global_method}")
-        if self.is_compound:
-            pr.info(f"External ports: {self._external_ports}")
-            pr.info(f"Internal ports: {self._internal_ports}")
-        pr.info("=" * 60)
+                pr.warning("The generalised matrix of the beam has infinite or undefined "
+                           "entries", context=(self._subject(), key))
 
     def _store_residuals(
         self,
@@ -4123,26 +4135,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                             self._S_per_domain[domain][key] = np.zeros(n_freqs, dtype=complex)
                         self._S_per_domain[domain][key][k] = S_d[ri, ci]
 
-    def _get_per_domain_s_matrices(self) -> Dict[str, np.ndarray]:
-        """Get per-domain S-matrices as arrays.
-
-        Returns
-        -------
-        dict
-            {domain: S_array} where S_array is
-            (n_freqs, n_port_modes_d, n_port_modes_d).
-        """
-        domain_S = {}
-
-        for domain in self.domains:
-            if domain not in self._S_per_domain:
-                continue
-
-            domain_S[domain] = self._domain_dict_to_matrix(
-                domain, self._S_per_domain[domain])
-
-        return domain_S
-
     def _build_results_dict(
         self,
         compute_s_params: bool,
@@ -4192,7 +4184,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         # Residuals
         results['residuals'] = self._residuals.copy()
 
-        return results
+        return SweepResults(results)._label(
+            'Sweep results', (self._subject(), sweep_text(self.frequencies)))
 
     # === Method comparison ===
 
@@ -4233,7 +4226,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         if results is None:
             # Use current solution
             if self._S_matrix is None:
-                raise ValueError("No S-parameters available. Call solve() first.")
+                raise self._no_results("No S-parameters yet")
 
             results = {
                 'frequencies': self.frequencies,
@@ -4412,6 +4405,14 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         
         return eigs_sorted
 
+    def _save_eigenmodes_or_warn(self) -> None:
+        if not self._project_path:
+            return                      # a solver without a project keeps them in memory
+        try:
+            self.save_eigenmodes(auto_compute=False)
+        except Exception as exc:
+            pr.warning("Could not save the eigenmodes", context=self._subject(), exc=exc)
+
     def calculate_resonant_modes(
         self,
         domain: str = None,
@@ -4462,17 +4463,19 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         # Check if matrices are available
         has_global = self.M_global is not None
         if not self.M and not has_global:
-            raise ValueError("Matrices not assembled. Call assemble_matrices() first.")
+            raise self._no_matrices()
 
         def compute_eigs(M_mat, K_mat, fes, label: str) -> Tuple[np.ndarray, np.ndarray]:
             """Shift-invert eigenpairs of one domain/global system (free DOFs)."""
             freedofs = fes.FreeDofs()
             free_idx = np.array([i for i in range(fes.ndof) if freedofs[i]], dtype=np.int64)
             if len(free_idx) == 0:
-                pr.warning(f"No free DOFs for {label}")
+                pr.warning("Every unknown lies on a conducting wall: there are no modes",
+                           context=(self._subject(), label))
                 return np.array([]), np.zeros((fes.ndof, 0))
             return self._compute_eigenpairs_sparse(
-                M_mat, K_mat, free_idx, fes.ndof, n_modes=n_modes or 50, sigma=sigma)
+                M_mat, K_mat, free_idx, fes.ndof, n_modes=n_modes or 50, sigma=sigma,
+                label='' if label == 'global' else label)
 
         def process_modes(raw_eigs: np.ndarray, raw_vecs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
             """Apply filtering to raw eigenvalues and eigenvectors."""
@@ -4484,8 +4487,10 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         if domain is not None:
             if domain == 'global':
                 if not has_global:
-                    raise ValueError("Global matrices not assembled. "
-                                    "Call assemble_matrices(assemble_global=True)")
+                    raise self._need(
+                        "The matrices of the whole model are not assembled",
+                        f"{self._typed()}.assemble_matrices(assemble_global=True)",
+                        error=ValueError)
                 raw_eigs, raw_vecs = compute_eigs(self.M_global, self.K_global, self._fes_global, 'global')
             elif domain in self.M:
                 raw_eigs, raw_vecs = compute_eigs(self.M[domain], self.K[domain], self._fes[domain], domain)
@@ -4501,10 +4506,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 self._init_eigen_cache()
                 self._eigenvalues_cache[domain] = res[0]
                 self._eigenvectors_cache[domain] = res[1]
-                try:
-                    self.save_eigenmodes(auto_compute=False)
-                except Exception:
-                    pass
+                self._save_eigenmodes_or_warn()
 
             return res
 
@@ -4528,22 +4530,9 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             if len(res) == 2:
                 self._eigenvalues_cache[d] = res[0]
                 self._eigenvectors_cache[d] = res[1]
-        try:
-            self.save_eigenmodes(auto_compute=False)
-        except Exception:
-            pass
+        self._save_eigenmodes_or_warn()
 
         return results
-
-    def get_eigenvalues(self, **kwargs):
-        """Deprecated alias for calculate_resonant_modes."""
-        import warnings
-        warnings.warn("get_eigenvalues() is deprecated. Use calculate_resonant_modes() instead.",
-                      DeprecationWarning, stacklevel=2)
-        res = self.calculate_resonant_modes(**kwargs)
-        if isinstance(res, dict):
-            return {k: v[0] for k, v in res.items()}
-        return res[0]
 
     def get_resonant_frequencies(
             self,
@@ -4863,37 +4852,84 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
 
     # === Info and printing ===
 
+    def _members(self) -> Dict[str, Tuple[str, ...]]:
+        """What can be typed on the solver, with what it holds now."""
+        whole, parts = self._Z_matrix is not None, bool(
+            self._Z_per_domain or self._foms_cache or self._netlist_foms)
+        if not (whole or parts):
+            return {'solve': ('solve()',), 'look at': ('port_map()', 'print_port_map()')}
+        return {
+            'results': (('fom',) if whole else ()) + (('foms',) if parts else ()),
+            'read': (('Z_dict', 'S_dict', 'export_touchstone()') if whole else ())
+            + (('get_resonant_frequencies()', 'port_map()') if self._netlist_foms is None
+               else ('port_map()',)),
+            'plot': (('plot_s_parameters()', 'plot_z_parameters()') if whole else ())
+            + (('plot_field()', 'plot_port_mode()') if self.port_modes else ()),
+            'solve': ('solve()', 'reset()', 'full_reset()')}
+
+    def _view_message(self, matrices: bool = False) -> pr.Message:
+        """The solver as a view: its model, its unknowns and what it has solved;
+        ``matrices`` adds the size of each system."""
+        items = []
+        asm = self._netlist_assembly()
+        order, kind, freqs = self.order, self.nedelec, self.frequencies
+        if asm is not None and self.mesh is None:
+            if self._netlist_foms is None and self._project_path:
+                self._restore_netlist_foms(asm)          # those of a reopened project
+            if self._netlist_foms is not None:           # solved part by part
+                cfg = self._netlist_foms._config
+                order, kind = cfg.get('order') or order, cfg.get('nedelec') or 'first'
+                if cfg.get('fmin') is not None and cfg.get('fmax') is not None:
+                    freqs = np.linspace(cfg['fmin'], cfg['fmax'], int(cfg.get('nsamples') or 1)) * 1e9
+            parts = [asm._components[k].base_name for k in asm._component_order]
+            counts = {n: parts.count(n) for n in parts}
+            items.append(Item('parts', aside=', '.join(
+                n if c == 1 else f"{n} ×{c}" for n, c in counts.items())))
+        else:
+            names = f": {', '.join(self.domains)}" if self.is_compound else ""
+            size = f" · {self.mesh.ne:,} elements" if self.mesh is not None else ""
+            items.append(Item('mesh', aside=f"{plural(len(self.domains), 'domain')}{names}{size}"
+                              if self.mesh is not None else "none yet"))
+            if self._ports:
+                inner = self._internal_ports if self.is_compound else []
+                items.append(Item('ports', aside=', '.join(self._external_ports or self._ports)
+                                  + (f" · between domains: {', '.join(inner)}" if inner else "")))
+        if self.port_solver is not None and self.port_modes:
+            items.append(Item('port modes', aside=' · '.join(self.port_solver._mode_summary())))
+        items.append(Item('elements', aside=f"order {order}, Nédélec {kind} kind"))
+        items += [Item(*row[:1], aside=row[1]) for row in self._unknowns_rows()]
+        if self.beam_setup is not None:
+            items.append(Item('beam', aside=self.beam_setup.describe()))
+        solved = freqs is not None and (
+            self._Z_matrix is not None or self._Z_per_domain or self._netlist_foms is not None)
+        items.append(Item('results', aside=sweep_text(freqs) if solved
+                          else "none yet"))
+        if matrices:
+            for name, M, K, B in ([(d, self.M[d], self.K[d], self.B.get(d))
+                                   for d in self.domains if d in self.M]
+                                  + ([('whole model', self.M_global, self.K_global,
+                                       self.B_global)] if self.M_global is not None else [])):
+                items.append(Item(f"matrices of {name}" if name != 'whole model' or self.M
+                                  else "matrices", children=[
+                    Item(key, aside=f"{shape_text(mat)} · {mat.nnz:,} nonzeros"
+                         if hasattr(mat, 'nnz') else shape_text(mat))
+                    for key, mat in (('K', K), ('M', M), ('B', B)) if mat is not None]))
+        return self._view("Frequency-domain solver", items=items, hint="" if solved else
+                          f"Run `{SOLVE.format(fds=self._typed())}`.")
+
+    def _unknowns_rows(self) -> List[Tuple[str, str]]:
+        """``[('unknowns', '3,440')]`` for a view; empty before there is a space."""
+        if self._fes_global is not None:
+            return [('unknowns', f"{self._fes_global.ndof:,}")]
+        sizes = {d: self._fes[d].ndof for d in self.domains if d in self._fes}
+        if not sizes:
+            return []
+        each = ', '.join(f"{d} {n:,}" for d, n in sizes.items()) if len(sizes) > 1 else ''
+        return [('unknowns', f"{sum(sizes.values()):,}" + (f" · {each}" if each else ''))]
+
     def print_info(self) -> None:
-        """Print solver information."""
-        self._print_structure_info()
-
-        print("\n--- Matrix Assembly Status ---")
-        print(f"Per-domain matrices assembled: {self._per_domain_matrices_assembled}")
-        print(f"Global matrices assembled: {self._global_matrices_assembled}")
-
-        if self._per_domain_matrices_assembled:
-            for domain in self.domains:
-                if domain in self.M:
-                    print(f"\n  {domain}:")
-                    print(f"    M: {self.M[domain].shape}, nnz: {self.M[domain].nnz}")
-                    print(f"    K: {self.K[domain].shape}, nnz: {self.K[domain].nnz}")
-                    print(f"    B: {self.B[domain].shape}")
-
-        if self._global_matrices_assembled:
-            print("\n  global:")
-            print(f"    M: {self.M_global.shape}, nnz: {self.M_global.nnz}")
-            print(f"    K: {self.K_global.shape}, nnz: {self.K_global.nnz}")
-            print(f"    B: {self.B_global.shape}")
-
-        print("\n--- Solution Status ---")
-        print(f"Solution available: {self.frequencies is not None}")
-        if self.frequencies is not None:
-            print(f"  Frequency range: {self.frequencies[0] / 1e9:.4f} - {self.frequencies[-1] / 1e9:.4f} GHz")
-            print(f"  Number of samples: {len(self.frequencies)}")
-            print(f"  Current global method: {self._current_global_method}")
-            print(f"  Per-domain results: {list(self._Z_per_domain.keys())}")
-            print(f"  Snapshots stored: {list(self.snapshots.keys())}")
-            print(f"  Coupled results cached: {self._Z_global_coupled is not None}")
+        """Print the solver: its model, its matrices and what it has solved."""
+        pr.show(self._view_message(matrices=True))
 
     def port_map(self) -> List[Dict]:
         """Detected ports, in the order ``nportmodes`` lists expect.
@@ -4981,131 +5017,108 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 'dims_mm': dims, 'modes': fam}
 
     def print_port_map(self) -> None:
-        """Print :meth:`port_map` as a table, with usage examples."""
+        """Print :meth:`port_map` as a table, with the ways to give ``nportmodes``."""
         rows = self.port_map()
-        netlist = any('section' in r for r in rows)
-        head = f'{"idx":>4s}  {"port":10s}{"geometry":12s}{"dims [mm]":26s}{"carries":14s}'
-        print(('  ' + f'{"section":12s}' if netlist else '') + head
-              + ('' if netlist else 'role'))
-        for r in rows:
-            pre = f'  {r.get("section", ""):12s}' if netlist else ''
-            tail = '' if netlist else r.get('role', '')
-            print(pre + f'{r["index"]:>4d}  {r["port"]:10s}{r["geometry"]:12s}'
-                  f'{r["dims_mm"]:26s}{r["modes"]:14s}' + tail)
+        sections: Dict[str, List[Dict]] = {}
+        for row in rows:
+            sections.setdefault(row.get('section', ''), []).append(row)
 
-        if netlist:
-            secs = {}
+        def ports(rows):
+            out = []
             for r in rows:
-                secs.setdefault(r['section'], []).append(r['port'])
-            print('\nThis is a netlist: each section is solved on its own, so '
-                  'nportmodes applies\nPER SECTION (not to the whole chain). '
-                  'The join ports are eliminated when\nthe sections are '
-                  'concatenated, so the coupled system has fewer ports.')
-            for s, ns in secs.items():
-                print(f'  section {s!r}: {len(ns)} ports -> '
-                      f'nportmodes={[1] * len(ns)} or '
-                      f'{{{", ".join(repr(n) + ": 1" for n in ns[:2])}, '
-                      f"'default': 1}}")
-            return
+                dims = r['dims_mm'].replace('^2', '²')
+                size = dims if not dims or 'mm' in dims or dims[0] == '(' else f"{dims} mm"
+                out.append(Item(r['port'], r['geometry'], aside=' · '.join(t for t in (
+                    size, f"carries {r['modes']} modes" if r['modes'] else '',
+                    '' if 'section' in r else r.get('role', '')) if t)))
+            return out
 
-        names = [r['port'] for r in rows]
-        n_int = sum(1 for r in rows if r.get('role', '').startswith('internal'))
-        print('\nnportmodes accepts:')
-        print('  int   nportmodes=1')
-        print(f'  list  nportmodes={[1] * len(names)}   '
-              f'(one entry per port, this order)')
-        ex = ', '.join(f"'{n}': 1" for n in names[:2])
-        print(f'  dict  nportmodes={{{ex}, \'default\': 1}}')
-        if n_int:
-            print(f'\n  {n_int} internal (join) port(s) are included above: a '
-                  f'glued assembly SHARES\n  its joins, so the port count is '
-                  f'not simply (ports per section) x (sections).\n  Give them '
-                  f'a count too -- the join modes set how well the halves '
-                  f'couple.')
+        def ways(names):
+            some = ', '.join(f"{n!r}: 1" for n in names[:2])
+            return [Item('nportmodes=1', aside="the same for every port"),
+                    Item(f"nportmodes={[1] * len(names)}", aside="one entry per port, in this "
+                                                                 "order"),
+                    Item(f"nportmodes={{{some}, 'default': 1}}", aside="by name")]
+
+        if '' not in sections:                  # a netlist: the ports of each part
+            items = [Item(f"part {name}", children=ports(rows) + [Item('')] + ways(
+                [r['port'] for r in rows])) for name, rows in sections.items()]
+            note = ("Each part is solved on its own, so `nportmodes` applies to the ports of "
+                    "a part, not to those of the whole chain. The ports the parts are joined "
+                    "at are gone once they are concatenated.")
+        else:
+            names = [r['port'] for r in rows]
+            inner = [r['port'] for r in rows if r.get('role', '').startswith('internal')]
+            items = ports(rows) + [Item('')] + ways(names)
+            note = (f"{listed(inner)} {'lies' if len(inner) == 1 else 'lie'} between two parts, "
+                    f"which share the face. The number of modes there sets how well the parts "
+                    f"are coupled." if inner else "")
+        pr.show(pr.Message(None, "Ports", (self._subject(),), items, note=note))
 
     def print_port_info(self) -> None:
-        """Print information about detected ports."""
-        if self.port_modes is None:
-            print("Port modes not computed. Call assemble_matrices() first.")
-            return
-
-        print("\n" + "=" * 60)
-        print("Port Information")
-        print("=" * 60)
-
-        fc_dict = self.port_solver.get_cutoff_frequencies_dict()
-        pol_info = self.port_solver.get_polarization_info()
-
+        """Print each port with its place in the model, its shape and its modes."""
+        if not self.port_modes:
+            raise self._no_port_modes()
+        cutoffs = self.port_solver.get_cutoff_frequencies_dict()
+        frames = self.port_solver.get_polarization_info()
+        items = []
         for port in self._ports:
-            domains_with_port = [
-                d for d, ports in self.domain_port_map.items()
-                if port in ports
-            ]
-
-            if port in self._external_ports:
-                if port == self._ports[0]:
-                    port_type = "EXTERNAL (input)"
-                else:
-                    port_type = "EXTERNAL (output)"
-            else:
-                port_type = "INTERNAL"
-
-            print(f"\nPort: {port} [{port_type}]")
-            print(f"  Adjacent domains: {domains_with_port}")
-
-            if port in pol_info:
-                print(f"  Normal: {pol_info[port]['normal']}")
-                print(f"  Orientation factor: {pol_info[port]['orientation_factor']}")
-
-            if port in fc_dict:
-                for mode, fc in fc_dict[port].items():
-                    print(f"  Mode {mode}: fc = {fc / 1e9:.4f} GHz")
-
-        print("=" * 60)
+            geometry = self.port_solver.port_geometries.get(port)
+            domains = [d for d, names in self.domain_port_map.items() if port in names]
+            role = "external" if port in self._external_ports else "between domains"
+            children = []
+            if port in frames:
+                normal = np.round(np.asarray(frames[port]['normal'], dtype=float), 6) + 0.0
+                children += [Item('normal', aside=', '.join(f"{x:g}" for x in normal)),
+                             Item('orientation', frames[port]['orientation_factor'])]
+            children += [Item(self.port_solver.short_mode_name(port, m), fc / 1e9, 'GHz',
+                              aside='cutoff frequency')
+                         for m, fc in cutoffs.get(port, {}).items()]
+            items.append(Item(port, geometry.describe() if geometry is not None else '',
+                              aside=' · '.join((role, *domains)), children=children))
+        pr.show(pr.Message(None, "Ports", (self._subject(),), items))
 
     def print_domain_info(self) -> None:
-        """Print detailed information about each domain."""
-        print("\n" + "=" * 60)
-        print("Domain Information")
-        print("=" * 60)
-
+        """Print each domain with its ports, its unknowns and its matrices."""
+        items = []
         for domain in self.domains:
-            print(f"\nDomain: {domain}")
-            ports = self.domain_port_map.get(domain, [])
-
-            port_info = []
-            for p in ports:
-                if p in self._external_ports:
-                    port_info.append(f"{p} (external)")
-                else:
-                    port_info.append(f"{p} (internal)")
-            print(f"  Ports: {port_info}")
-
-            if domain in self._fes:
-                fes = self._fes[domain]
-                print(f"  FES ndof: {fes.ndof}")
-
-            if domain in self.M:
-                print(f"  M shape: {self.M[domain].shape}, nnz: {self.M[domain].nnz}")
-                print(f"  K shape: {self.K[domain].shape}, nnz: {self.K[domain].nnz}")
-
+            fes = self._fes.get(domain)
+            names = [p + ("" if p in self._external_ports else " (between domains)")
+                     for p in self.domain_port_map.get(domain, [])]
+            children = [Item('ports', aside=', '.join(names) or 'none')]
+            if fes is not None:
+                children.append(Item('unknowns', aside=f"{fes.ndof:,}"))
+            children += [Item(key, aside=f"{shape_text(store[domain])} · "
+                                         f"{store[domain].nnz:,} nonzeros")
+                         for key, store in (('K', self.K), ('M', self.M)) if domain in store]
             if domain in self.B:
-                print(f"  B shape: {self.B[domain].shape}")
-
+                children.append(Item('B', aside=shape_text(self.B[domain])))
             if domain in self.snapshots:
-                print(f"  Snapshots shape: {self.snapshots[domain].shape}")
-
+                children.append(Item('snapshots', aside=shape_text(self.snapshots[domain])))
             if domain in self._Z_per_domain:
-                n_params = len([k for k in self._Z_per_domain[domain].keys()])
-                print(f"  Z-parameters computed: {n_params} entries")
-
+                children.append(Item('results', aside=sweep_text(self.frequencies)))
+            items.append(Item(domain, children=children))
         if self._fes_global is not None:
-            print("\nGlobal (coupled):")
-            print(f"  FES ndof: {self._fes_global.ndof}")
-            print(f"  M_global shape: {self.M_global.shape}")
-            print(f"  External ports: {self._external_ports}")
+            children = [Item('ports', aside=', '.join(self._external_ports)),
+                        Item('unknowns', aside=f"{self._fes_global.ndof:,}")]
+            if self.K_global is not None:
+                children.append(Item('K', aside=f"{shape_text(self.K_global)} · "
+                                                f"{self.K_global.nnz:,} nonzeros"))
+            items.append(Item('whole model', children=children))
+        pr.show(pr.Message(None, "Domains", (self._subject(),), items))
 
-        print("=" * 60)
+    def _no_matrices(self) -> Exception:
+        return self._need("No matrices yet", f"{self._typed()}.solve(...)", error=ValueError,
+                          note=f"`{self._typed()}.assemble_matrices()` makes them without a "
+                               f"solve.")
+
+    def _no_port_modes(self) -> Exception:
+        return self._need("No port modes yet", f"{self._typed()}.solve(...)", error=ValueError,
+                          note=f"`{self._typed()}.assemble_matrices(nportmodes=...)` makes them "
+                               f"without a solve.")
+
+    def _no_results(self, what: str = "No results yet") -> Exception:
+        return self._need(what, SOLVE.format(fds=self._typed()), error=ValueError)
 
     # === Visualization methods ===
 
@@ -5118,7 +5131,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
     ) -> None:
         """Visualize port eigenmode pattern."""
         if self.port_modes is None:
-            raise ValueError("Port modes not computed. Call assemble_matrices() first.")
+            raise self._no_port_modes()
 
         if port not in self.port_modes:
             raise ValueError(f"Port '{port}' not found. Available: {list(self.port_modes.keys())}")
@@ -5131,16 +5144,9 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         fc_dict = self.port_solver.get_cutoff_frequencies_dict()
         fc = fc_dict.get(port, {}).get(mode, 0)
 
-        if port in self._external_ports:
-            if port == self._ports[0]:
-                port_type = "external (input)"
-            else:
-                port_type = "external (output)"
-        else:
-            port_type = "internal"
-
-        print(f"\nPort Mode: {port} [{port_type}], Mode {mode}")
-        print(f"Cutoff frequency: {fc / 1e9:.4f} GHz")
+        role = "external" if port in self._external_ports else "between domains"
+        caption(f"Mode {self.port_solver.short_mode_name(port, mode)}", port, role,
+                f"cutoff {fc / 1e9:.4f} GHz", component if component != 'all' else '')
 
         if component == 'abs':
             cf_plot = Norm(mode_cf)
@@ -5149,11 +5155,11 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         elif component == 'imag':
             cf_plot = mode_cf.imag
         elif component == 'all':
-            print("Plotting Real part:")
+            pr.echo("Real part")
             _display_webgui_fallback(Draw(mode_cf.real, self.mesh, **kwargs))
-            print("\nPlotting Imaginary part:")
+            pr.echo("Imaginary part")
             _display_webgui_fallback(Draw(mode_cf.imag, self.mesh, **kwargs))
-            print("\nPlotting Magnitude:")
+            pr.echo("Magnitude")
             _display_webgui_fallback(Draw(Norm(mode_cf), self.mesh, **kwargs))
             return
         else:
@@ -5169,7 +5175,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         component: Literal['real', 'imag', 'abs'] = None,
         field_type: Literal['E', 'H'] = 'E',
         clipping: Optional[Dict] = None,
-        euler_angles: Optional[List] = [45, -45, 0],
+        euler_angles: Optional[Sequence[float]] = (45, -45, 0),
         **kwargs
     ) -> None:
         """
@@ -5197,7 +5203,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             :param euler_angles:
         """
         if self.frequencies is None:
-            raise ValueError("No solution available. Call solve() first.")
+            raise self._no_results("No fields yet")
 
         if freq_idx >= len(self.frequencies):
             raise ValueError(f"freq_idx {freq_idx} out of range [0, {len(self.frequencies) - 1}]")
@@ -5216,10 +5222,6 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 f"Port '{excitation_port}' not available for {snapshot_key}. "
                 f"Available: {available_ports}"
             )
-
-        print(f"\nField visualization at f = {freq / 1e9:.4f} GHz")
-        print(f"Source: {snapshot_key}")
-        print(f"Excitation: {excitation_port}, mode {excitation_mode}")
 
         # Reconstruct field from snapshots
         E_gf = self._reconstruct_field(
@@ -5249,14 +5251,16 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
         else:
             cf_plot = field_cf
 
-        print(f"Plotting: |{field_label}| ({component})")
+        caption(f"{field_label} field", self._subject(), f"{freq / 1e9:.4f} GHz",
+                f"excited at {excitation_port}, mode {excitation_mode}",
+                '' if snapshot_key == 'global' else snapshot_key, component or '')
 
         draw_kwargs = kwargs.copy()
         if clipping:
             draw_kwargs['clipping'] = clipping
 
         if euler_angles:
-            draw_kwargs['euler_angles'] = euler_angles
+            draw_kwargs['euler_angles'] = list(euler_angles)
 
         _display_webgui_fallback(Draw(BoundaryFromVolumeCF(cf_plot), self.mesh, **draw_kwargs))
     def _get_snapshot_context(
@@ -5395,7 +5399,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             method_label = self._current_global_method or "Global"
 
         if S is None:
-            raise ValueError("S-parameters not available. Call solve() first.")
+            raise self._no_results("No S-parameters yet")
 
         freqs_ghz = self.frequencies / 1e9
         n_ports = S.shape[1]
@@ -5417,7 +5421,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             j = int(param[2]) - 1
 
             if i >= n_ports or j >= n_ports:
-                print(f"Warning: {param} out of range, skipping")
+                pr.warning(f"There is no {param}: it is left out of the plot",
+                           context=(self._subject(), modes_text(n_ports)))
                 continue
 
             s_val = S[:, i, j]
@@ -5493,7 +5498,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             method_label = self._current_global_method or "Global"
 
         if Z is None:
-            raise ValueError("Z-parameters not available. Call solve() first.")
+            raise self._no_results("No Z-parameters yet")
 
         freqs_ghz = self.frequencies / 1e9
         n_ports = Z.shape[1]
@@ -5514,7 +5519,8 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             j = int(param[2]) - 1
 
             if i >= n_ports or j >= n_ports:
-                print(f"Warning: {param} out of range, skipping")
+                pr.warning(f"There is no {param}: it is left out of the plot",
+                           context=(self._subject(), modes_text(n_ports)))
                 continue
 
             z_val = Z[:, i, j]
@@ -5638,7 +5644,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             Index of closest frequency sample
         """
         if self.frequencies is None:
-            raise ValueError("No solution available.")
+            raise self._no_results()
 
         freq_hz = freq_ghz * 1e9
         idx = np.argmin(np.abs(self.frequencies - freq_hz))
@@ -5670,7 +5676,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             return self._S_global_coupled[idx]
         else:
             if self._S_matrix is None:
-                raise ValueError("S-parameters not available.")
+                raise self._no_results("No S-parameters yet")
             return self._S_matrix[idx]
 
     def get_z_at_frequency(
@@ -5699,7 +5705,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             return self._Z_global_coupled[idx]
         else:
             if self._Z_matrix is None:
-                raise ValueError("Z-parameters not available.")
+                raise self._no_results("No Z-parameters yet")
             return self._Z_matrix[idx]
 
     def export_touchstone(
@@ -5742,7 +5748,7 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
             S, Z = self._S_matrix, self._Z_matrix
 
         if S is None:
-            raise ValueError("S-parameters not available.")
+            raise self._no_results("No S-parameters yet")
         if format not in ('MA', 'DB', 'RI'):
             raise ValueError(f"format must be 'MA', 'DB' or 'RI', got {format!r}")
 
@@ -5754,11 +5760,11 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 raise ValueError(f"z0 must be a positive impedance in ohm, got {z0!r}")
             S = ParameterConverter.z_to_s(Z, z0)
         else:
-            warnings.warn(
-                "export_touchstone(z0=None) writes S referenced to each port's own "
-                "impedance, but the file's option line says R 50: a tool reading the "
-                "file takes the data as 50-ohm S-parameters. Pass z0=50 (the default) "
-                "for a file that is exact as written.", UserWarning, stacklevel=2)
+            pr.warning(
+                "The file says R 50, but S is referenced to each port's own impedance",
+                context=(self._subject(), "export_touchstone(z0=None)"),
+                note="A program that reads the file takes its data as 50 Ohm S-parameters.",
+                hint="Leave out `z0`, or set it to 50, for a file that is right as written.")
 
         n_ports = S.shape[1]
         n_freqs = len(self.frequencies)
@@ -5808,41 +5814,33 @@ class FrequencyDomainSolver(BaseEMSolver, FDSEigenMixin):
                 for ln in lines[1:]:
                     f.write(f"  {ln}\n")
 
-        print(f"Exported to {filename}")
+        live.line("Touchstone file", filename, plural(n_freqs, "frequency", "frequencies"),
+                  "each port's own impedance" if z0 is None else f"{z0:g} Ohm")
         return filename
 
     def reset(self) -> None:
         """Reset solver state, clearing all results but keeping geometry."""
+        self._drop_results()
+        live.line('Frequency domain', self._subject(),
+                  "results cleared, the matrices are kept")
+
+    def _drop_results(self) -> None:
         self._clear_results()
         self._netlist_foms = None
         self.frequencies = None
         self._invalidate_cache()
-        print("Solver state reset. Matrices retained.")
 
     def full_reset(self) -> None:
         """Full reset including matrices."""
-        self.reset()
+        self._drop_results()
 
         # FE spaces, K/M/B and the loss matrices C/D, assembly flags, port
         # solver and port modes (rebuilt by the next solve)
         self._reset_discretisation()
 
-        print("Full solver reset. All data cleared.")
+        live.line('Frequency domain', self._subject(), "results and matrices cleared")
 
     def __repr__(self) -> str:
-        """String representation."""
-        status = []
-        status.append(f"FrequencyDomainSolver(order={self.order})")
-        status.append(f"  Structure: {'Compound' if self.is_compound else 'Single'}")
-        status.append(f"  Domains: {self.n_domains}")
-        status.append(f"  Ports: {self._n_ports} total, {len(self._external_ports)} external")
-
-        if self._per_domain_matrices_assembled or self._global_matrices_assembled:
-            status.append(f"  Matrices: per_domain={self._per_domain_matrices_assembled}, "
-                        f"global={self._global_matrices_assembled}")
-
-        if self.frequencies is not None:
-            status.append(f"  Solution: {len(self.frequencies)} frequencies, "
-                        f"method={self._current_global_method}")
-
-        return "\n".join(status)
+        solved = (sweep_text(self.frequencies) if self.frequencies is not None
+                  else "not solved")
+        return f"<FrequencyDomainSolver of {self._subject()}: {solved}>"

@@ -60,7 +60,7 @@ fig.savefig("s_parameters.png", dpi=200)
 ## Get the timings
 
 ```python
-proj.timing_summary()          # prints stage times, reduction and speed-up
+proj.timing_summary()          # a table of stage times, reduction and speed-up
 ```
 
 The same numbers are saved in `timing.json` in the project folder.

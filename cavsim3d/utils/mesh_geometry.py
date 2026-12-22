@@ -14,6 +14,15 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 
+def _is_quad(els) -> np.ndarray:
+    """Which rows of ``Elements2D().NumPy()`` are quadrilaterals."""
+    if 'type' in els.dtype.names:           # Netgen >= 6.2.2608: element type code
+        from netgen.meshing import ElementNV
+        return ElementNV[els['type']] == 4
+    npts = els['np']                        # older Netgen: number of points
+    return (npts == 4) | (npts == 8)
+
+
 def _surface_selection(mesh, keep: Sequence[int]):
     """Triangles (quadrilaterals split) of the surface elements whose face
     descriptor (1-based) is in ``keep``: vertex coordinates ``(n, 3, 3)``,
@@ -27,9 +36,8 @@ def _surface_selection(mesh, keep: Sequence[int]):
                 np.zeros(0, dtype=bool))
     coords = np.asarray(ng.Coordinates())
     nodes = els['nodes'][sel].astype(np.int64) - 1          # 1-based point numbers
-    npts = els['np'][sel]
     elem = np.nonzero(sel)[0]
-    quad = (npts == 4) | (npts == 8)
+    quad = _is_quad(els)[sel]
     tris = [nodes[:, [0, 1, 2]]]
     index = [els['index'][sel]]
     elems = [elem]

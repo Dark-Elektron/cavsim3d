@@ -97,7 +97,7 @@ class TestPortMap:
     def test_print_port_map_runs(self, tmp_path, capsys):
         self._proj(tmp_path).fds.print_port_map()
         out = capsys.readouterr().out
-        assert 'nportmodes accepts' in out
+        assert 'nportmodes=1' in out and 'one entry per port' in out
         assert 'port1' in out
 
 
@@ -183,8 +183,8 @@ class TestAssemblies:
         asm.add('cell', self._section(), n=2)
         p.fds.print_port_map()
         out = capsys.readouterr().out
-        assert 'PER SECTION' in out
-        assert "section 'cell'" in out
+        assert 'Each part is solved on its own' in out
+        assert 'part cell' in out
 
 
 class TestAssemblyChainGeometry:

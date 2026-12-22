@@ -16,7 +16,7 @@ def _parse_ends(ends):
     try:
         left, right = ends
     except (TypeError, ValueError):
-        raise ValueError(f"ends must be 'pmc', 'pec' or a (left, right) pair, got {ends!r}.")
+        raise ValueError(f"ends must be 'pmc', 'pec' or a (left, right) pair, got {ends!r}.") from None
     out = []
     for side, want in (('left', left), ('right', right)):
         key = str(want).lower()

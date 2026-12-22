@@ -27,8 +27,8 @@ from cavsim3d.analytical.cst_result import CSTResult
 cst = CSTResult("cst_reference/my_model")        # the folder that contains Export/
 ```
 
-The loader prints the band, the number of ports and modes per port, and how many S- and
-Z-parameters it found. `cst.frequencies` is in Hz, `cst.S_matrix` and `cst.Z_matrix` are
+The loader prints the band, the number of ports and modes per port, and how many S-, Z- and
+Y-parameters it found. A warning names the files it left out, and why. `cst.frequencies` is in Hz, `cst.S_matrix` and `cst.Z_matrix` are
 `[frequency, response, excitation]`.
 
 ## Plot both on the same axes

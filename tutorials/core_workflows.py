@@ -7,12 +7,8 @@ THIS FILE IS THE ALWAYS-CURRENT REFERENCE FOR HOW THE CORE PIECES CONNECT.
 It MUST be updated whenever core functionality changes or a new core feature
 is added (solver stages, ROM, concatenation, assembly/netlist, import/reuse).
 Helper functions (plotting utilities etc.) do not require updates here.
-Last updated: 2026-10-07 (reduced models with the beam: fom.reduce() /
-foms.reduce() carry the beam, roms.concatenate() joins reduced parts with it
-at any frequency -- 6e; beam excitation: proj.add_beam(), fom.s_tilde, a beam
-added to a solved project, the parts' S~ joined by foms.concatenate() -- also
-coupled parts, repeated or imported (6d); generate_mesh() curves to order 4
-when a beam is defined -- section 6).  What changed: CHANGELOG.md.
+Last updated: 2026-12-22 (what the code prints, set_verbose / set_output, and
+objects that show what they hold -- 1a).  What changed: CHANGELOG.md.
 =============================================================================
 
 Operation philosophy
@@ -76,6 +72,8 @@ from pathlib import Path
 
 import numpy as np
 
+import cavsim3d
+
 from cavsim3d.core.em_project import EMProject   # also: from cavsim3d import EMProject
 from cavsim3d.geometry.primitives import RectangularWaveguide
 
@@ -89,9 +87,8 @@ FOM_CFG = dict(fmin=1.8, fmax=2.4, nsamples=4, nportmodes=1, order=2)
 #   nedelec='first' (the default solve setting) builds every H(curl) space from
 #   first-kind Nedelec elements: the same curls as 'second' with ~1/3 fewer
 #   unknowns at order 2 (the count CST uses); saved with the project, a change
-#   recomputes.  With 'second' the direct solver stores and factorises the
-#   symmetric system matrix as symmetric (same speed, half the memory); with
-#   'first' the full matrix factorises faster.
+#   recomputes.  The direct solver stores and factorises the system matrix as
+#   symmetric with either kind: less memory and faster than the full matrix.
 #   solver_type='auto' (the default) factorises A(w) when the factorisation
 #   fits in free memory -- one factorisation per sample serves every port mode
 #   and beam -- and else solves iteratively: COCG with a BDDC preconditioner,
@@ -137,6 +134,26 @@ print(f"   ROM sweep: {res['Z'].shape[0]} frequency points, "
 # RWGAnalytical(...).all_eigenfrequencies() (boundary_type='PMC', the default).
 f_res = proj.fds.fom.get_resonant_frequencies(n_modes=3)
 print(f"   FOM resonances [GHz]: {np.round(f_res / 1e9, 4)}")
+
+
+# --------------------------------------------------------------------------- #
+# 1a. WHAT IS PRINTED:  objects that show themselves, more or less output      #
+# --------------------------------------------------------------------------- #
+banner("1a. Output:  print(obj), set_verbose(), set_output()")
+
+# Every object -- project, geometry, solver, fom/rom/concat, solve() results --
+# prints as a view: what it holds, and what can be called on it.  In a notebook
+# the name alone on the last line of a cell does the same.
+print(rom)
+print(res)
+
+# Every run leaves a line, its direct steps one each above it.  Verbose mode
+# adds the steps inside them, for a block, a solve (verbose=True) or for good
+# (cavsim3d.set_verbose(True)):
+with cavsim3d.verbose():
+    rom.solve(fmin=1.8, fmax=2.4, nsamples=50)
+# cavsim3d.set_output(progress=False) turns the run lines off.  Warnings are
+# cavsim3d.CavsimWarning, so the warnings module can filter them.
 
 
 # --------------------------------------------------------------------------- #
@@ -317,7 +334,7 @@ proj2.create_primitive("rwg", name="h1", a=A, L=L, b=B_, maxh=MAXH)
 proj2.create_primitive("rwg", name="h2", a=A, L=L, b=B_, maxh=MAXH)
 #   a second part: the geometry becomes a chain h1 -> h2 along +Z
 proj2.generate_mesh(maxh=MAXH)
-#   prints "Main axis: Z (default)", the parts in order, and
+#   prints the layout: "Main axis: Z (default)", the parts in order, and
 #   "Mesh strategy: glued" -- plain parts, each used once: ONE glued mesh
 
 proj2.fds.solve(config=dict(**FOM_CFG, per_domain=True,
@@ -519,22 +536,29 @@ print("""
 
 
 # =========================================================================== #
-# 6. BEAM EXCITATION:  proj.add_beam() -> fom.s_tilde, fom.beam_impedance()   #
+# 6. BEAM EXCITATION:  proj.add_beam() -> fom.z_tilde, fom.beam_impedance()   #
 # =========================================================================== #
-banner("6. Beam: proj.add_beam() -> fom.s_tilde, fom.beam_impedance()")
+banner("6. Beam: proj.add_beam() -> fom.z_tilde, fom.beam_impedance()")
 
 # A beam is a line current of 1 A along proj.main_axis at the speed of light
 # (beta = 1), at the transverse position x=, y= (metres; default: the axis).
 # It is project-level input (saved in project.json, the same name replaces).
 # The same solve() adds one column per beam and one row per voltage path --
 # every beam is a path; add_beam_path() adds paths without current -- to the
-# port results, as the generalised matrices
-#     fom.s_tilde = [[S, k], [h, z_b]]      fom.z_tilde = [[Z, k_Z], [h_Z, z_oc]]
+# port results.  The solve assembles the generalised impedance matrix
+#     fom.z_tilde = [[Z, k_Z], [h_Z, z_oc]]   (ohm, every port mode open)
+# and converts it (docs/theory/beam_conversions.md) to
+#     fom.s_csc = [[S, k], [h, z_b]]          (CSC-BEAM, ports matched, mixed units)
+#     fom.s_tilde                             (dimensionless: the beam with waves,
+#                                              R_b = fom.beam_zref = 376.73 ohm)
+#     fom.y_tilde                             (siemens, ports and beam port shorted)
 # k: the waves the beam sends into the port modes; h: the beam voltage of an
 # incoming wave; z_b / z_oc: the beam impedance with every port mode matched /
-# open.  fom.beam_impedance() = Z_par = -z_b (ports='open': -z_oc).  Labels:
-# port modes '1(1)', ..., beams and paths 'b(1)', ...; keys excitation first
-# ('b(1)2(1)' = k into port 2 mode 1, 'b(1)b(1)' = z_b).
+# open.  The beam voltage v = -int E_z exp(+j k_b s) ds makes the beam a port
+# oriented like the port modes (1/2 Re(v i*): the power it gives the structure):
+# fom.beam_impedance() = Z_par = z_b (ports='open': z_oc).  Labels: port
+# modes '1(1)', ..., beams and paths 'b(1)', ...; keys excitation first
+# ('b(1)2(1)' = k into port 2 mode 1, 'b(1)b(1)' = z_b in s_csc_dict).
 # The solver carries the scattered field E_s = E - E_free (the beam's own field
 # E_free is known in closed form): one factorisation per sample serves ports
 # and beams, the beam line need not be part of the mesh, and without a beam
@@ -579,9 +603,17 @@ rows, cols = fom6.tilde_labels
 print(f"   S~ rows {rows}\n      columns {cols}")
 print(f"   Z_par = {np.round(fom6.beam_impedance(), 3)} Ohm "
       f"(open ports: {np.round(fom6.beam_impedance(ports='open'), 3)})")
-#   fom6.s_tilde_dict['b(1)1(1)'] (k into port 1 mode 1), fom6.plot_beam_impedance(),
-#   fom6.beam_field(i) (E_s + E_free at sample i), fom6.z_tilde: all saved in
-#   fds/fom/{s_tilde,z_tilde,snapshots_beam}/ and matrices/beam_global.h5.
+# S~ and Y~ have entries of one unit each.  The beam's entry of S~ is Z_par
+# against R_b: (Z_par - R_b) / (Z_par + R_b); Y~ = Z~^-1.
+St6, Yt6 = fom6.s_tilde, fom6.y_tilde
+Rb = fom6.beam_zref
+print(f"   S~ {St6.shape[1:]}: s_bb = (Z_par - R_b)/(Z_par + R_b) "
+      f"{np.allclose(St6[:, -1, -1], (fom6.beam_impedance() - Rb) / (fom6.beam_impedance() + Rb))}"
+      f", Y~ Z~ = 1 {np.allclose(Yt6 @ fom6.z_tilde, np.eye(St6.shape[1]))}")
+#   fom6.s_csc_dict['b(1)1(1)'] (k into port 1 mode 1), fom6.plot_beam_impedance(),
+#   fom6.beam_field(i) (E_s + E_free at sample i): Z~ and S~_CSC are saved in
+#   fds/fom/{z_tilde,s_csc,snapshots_beam}/ and matrices/beam_global.h5; S~ and
+#   Y~ are converted from them when read.
 
 # 6b. A beam added to a SOLVED project: only the beam columns are solved (with
 # the stored port solutions), the port results stay bit for bit.  The same
@@ -591,15 +623,15 @@ S_before = proj1b.fds.fom._S_matrix.copy()
 proj1b.add_beam("beam", x=A / 2, y=B_ / 2)
 proj1b.fds.solve(config=FOM_CFG)
 print(f"   beam added to single_rwg: S unchanged "
-      f"{np.array_equal(proj1b.fds.fom._S_matrix, S_before)}, S~ "
-      f"{proj1b.fds.fom.s_tilde.shape[1:]}")
+      f"{np.array_equal(proj1b.fds.fom._S_matrix, S_before)}, S~_CSC "
+      f"{proj1b.fds.fom.s_csc.shape[1:]}")
 #   In a uniform guide the beam's field is the guide's own: Z_par, k and h are 0.
 #   This mesh (maxh 60 mm, made for the port modes) is far too coarse for the
 #   beam's field, which is strong near the walls: a beam needs a finer mesh
 #   (maxh 10 mm, order 3 here gives |Z_par| < 1e-3 Ohm; tests/test_beam.py).
 
 # 6c. FOM + concatenation: the parts solved one by one (their faces to each
-# other are ports), each with its S~; foms.concatenate() joins them at the cut
+# other are ports), each with its S~_CSC; foms.concatenate() joins them at the cut
 # (CSC-BEAM): the waves leaving one face enter the other, the beam current is
 # the same in both parts, their beam voltages add.  No full-order matrices are
 # built; the join holds the full-order frequencies (other frequencies: join
@@ -618,7 +650,7 @@ print(f"   parts joined vs one piece: Z_par differs by {rel.max():.1%} "
 # unique part is solved once, with the beams where they run through it, in its
 # own frame.  The beams are given in the first part's frame; every next part
 # sits with its joined face centred on the face it joins.  fds.foms.concatenate()
-# joins the copies through their S~, each with the phase of its position along
+# joins the copies through their S~_CSC, each with the phase of its position along
 # the axis (exp(-j k z) on its beam columns, exp(+j k z) on its path rows).  An
 # imported part solved without a beam gets its beam columns computed HERE from
 # its stored port solutions (its project is read, never written); its samples
@@ -647,7 +679,7 @@ proj6c.add("cell", Cell(), n=2)                    # repeated: coupled through p
 proj6c.generate_mesh(maxh=0.014)
 proj6c.add_beam("beam", x=0.035, y=0.03)           # 5 mm off the pipe's centre
 proj6c.fds.solve(config=CELL_CFG)                  # the cell once, with the beam
-chain6 = proj6c.fds.foms.concatenate()             # the copies joined through S~
+chain6 = proj6c.fds.foms.concatenate()             # the copies joined through S~_CSC
 proj6w = EMProject(name="beam_cells_whole", base_dir=str(WORK), overwrite=True)
 proj6w.add("c1", Cell())
 proj6w.add("c2", Cell())                           # each once: glued, one mesh
@@ -666,12 +698,13 @@ print(f"   two copies joined vs one piece: Z_par differs by {rel.max():.1%}")
 # singular value; only the beam field's free part -- its wall values are the
 # lift of -E_free, added back).  The beam's phase runs along the structure, so
 # its load and outputs are stored at Chebyshev points of the band and
-# interpolated: the reduced model gives S~ at any frequency of its band (+10 %
-# on each side; further raises) without the mesh.  roms.concatenate() joins the
-# reduced parts' S~ at every concat.solve(), each copy with the phase of its
+# interpolated: the reduced model gives Z~ and S~_CSC (so S~, Y~) at any
+# frequency of its band (+10 % on each side; further raises) without the mesh.
+# roms.concatenate() joins the reduced parts' S~_CSC at every concat.solve(),
+# each copy with the phase of its
 # position.  Sample finer than v_b / (2 L) for a structure of length L.
-# A single part: proj.fds.fom.reduce(tol) -> rom.solve(...) -> rom.s_tilde,
-# rom.beam_impedance().  docs/theory/beam_reduction.md (section 10).
+# A single part: proj.fds.fom.reduce(tol) -> rom.solve(...) -> rom.s_csc,
+# rom.beam_impedance().  docs/theory/beam_reduction.md (section 12).
 proj6c.fds.solve(config=dict(CELL_CFG, nsamples=9))      # snapshots for the reduction
 fom_join6 = proj6c.fds.foms.concatenate()                 # at the 9 full-order samples
 concat6 = proj6c.fds.foms.reduce(tol=1e-8).concatenate()
@@ -680,7 +713,8 @@ rel = (np.abs(concat6.beam_impedance() - fom_join6.beam_impedance())
        / np.abs(fom_join6.beam_impedance()))
 print(f"   reduced copies joined vs full-order join: Z_par differs by {rel.max():.1e}")
 concat6.solve(fmin=2.6, fmax=3.4, nsamples=401)           # any frequencies of the band
-print(f"   reduced join, 401 frequencies: S~ {concat6.s_tilde.shape}")
+print(f"   reduced join, 401 frequencies: S~_CSC {concat6.s_csc.shape}, "
+      f"S~ {concat6.s_tilde.shape}, Y~ {concat6.y_tilde.shape}")
 # a long sweep of a big joined model: no coupled state kept, points where wanted
 concat6.solve(frequencies=np.r_[2.6:3.4:2001j, 3.0 + 1e-6 * np.arange(-5, 6)],
               store_snapshots=False)

@@ -9,7 +9,6 @@ Provides shared functionality for eigenmode analysis across different solver typ
 
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union, Literal, Any
-import time
 import numpy as np
 import scipy.sparse as sp
 import scipy.linalg as sl
@@ -21,6 +20,9 @@ from cavsim3d.core.constants import MIN_EIGENVALUE, SIGMA_COPPER
 from cavsim3d.solvers.figures_of_merit import (ModePiece, beam_line, field_on_line,
                                                figures_of_merit, voltage)
 import cavsim3d.utils.printing as pr
+from cavsim3d.utils import progress as live
+from cavsim3d.utils.printing import Item
+from cavsim3d.utils.views import caption
 from pathlib import Path
 from cavsim3d.geometry.base import _display_webgui_fallback
 
@@ -181,16 +183,6 @@ class EigenMixinBase:
         if self._eigenvectors_cache is None:
             self._eigenvectors_cache = {}
 
-    def _clear_eigen_cache(self, domain: str = None) -> None:
-        """Clear eigenvalue cache for a domain or all domains."""
-        self._init_eigen_cache()
-        if domain is None:
-            self._eigenvalues_cache = {}
-            self._eigenvectors_cache = {}
-        else:
-            self._eigenvalues_cache.pop(domain, None)
-            self._eigenvectors_cache.pop(domain, None)
-
     @staticmethod
     def _filter_eigenvalues(
             eigenvalues: np.ndarray,
@@ -302,9 +294,8 @@ class EigenMixinBase:
         try:
             eigenvalues, eigenvectors = sl.eigh(K, M)
         except Exception as e:
-            print(f"Warning: Dense eigh failed: {e}")
-            print("Trying with regularization...")
-
+            pr.info(f"the mass matrix is nearly singular ({e}): solving with a small multiple "
+                    f"of the identity added to it")
             # Add small regularization to M
             eps = 1e-10 * np.max(np.abs(np.diag(M)))
             M_reg = M + eps * np.eye(M.shape[0])
@@ -347,12 +338,14 @@ class EigenMixinBase:
             free_dofs: np.ndarray,
             n_dof_full: int,
             n_modes: int = 50,
-            sigma: float = None
+            sigma: float = None,
+            label: str = ''
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Compute eigenpairs using sparse solver with shift-invert.
 
-        For full-order systems with sparse matrices.
+        For full-order systems with sparse matrices.  ``label`` names the domain on
+        the progress line.
         """
         if len(free_dofs) == 0:
             return np.array([]), np.zeros((n_dof_full, 0))
@@ -380,35 +373,40 @@ class EigenMixinBase:
         eigenvalues = None
         eigenvectors_free = None
 
-        try:
-            # Try sparse solver with shift-invert
-            M_csr = sp.csr_matrix(M_free) if sp.issparse(M_free) else sp.csr_matrix(M_free)
-            K_csr = sp.csr_matrix(K_free) if sp.issparse(K_free) else sp.csr_matrix(K_free)
-
-            eigenvalues, eigenvectors_free = eigsh(
-                K_csr, k=k, M=M_csr,
-                sigma=sigma, which='LM',
-                return_eigenvectors=True
-            )
-
-        except Exception as e1:
-            print(f"Note: Sparse eigsh failed: {e1}")
-            print("Falling back to dense solver...")
-
+        subject = self._subject()
+        with live.progress('Eigenmodes', f"{subject} {label}" if label else subject) as run:
+            run.summary(f"the {pr.plural(k, 'eigenvalue')} nearest "
+                        f"{np.sqrt(sigma) / (2e9 * np.pi):.4g} GHz", f"{n_free:,} unknowns")
             try:
-                M_dense = M_free.toarray() if sp.issparse(M_free) else np.array(M_free)
-                K_dense = K_free.toarray() if sp.issparse(K_free) else np.array(K_free)
+                # Try sparse solver with shift-invert
+                M_csr = sp.csr_matrix(M_free) if sp.issparse(M_free) else sp.csr_matrix(M_free)
+                K_csr = sp.csr_matrix(K_free) if sp.issparse(K_free) else sp.csr_matrix(K_free)
 
-                eigenvalues, eigenvectors_free = sl.eigh(K_dense, M_dense)
+                eigenvalues, eigenvectors_free = eigsh(
+                    K_csr, k=k, M=M_csr,
+                    sigma=sigma, which='LM',
+                    return_eigenvectors=True
+                )
 
-                # Same selection as shift-invert: the k modes nearest sigma
-                keep = np.sort(np.argsort(np.abs(eigenvalues - sigma))[:k])
-                eigenvalues = eigenvalues[keep]
-                eigenvectors_free = eigenvectors_free[:, keep]
+            except Exception as e1:
+                pr.info(f"the sparse eigenvalue solver failed ({e1}): using the dense one")
 
-            except Exception as e2:
-                print(f"Error: Dense solver also failed: {e2}")
-                return np.array([]), np.zeros((n_dof_full, 0))
+                try:
+                    M_dense = M_free.toarray() if sp.issparse(M_free) else np.array(M_free)
+                    K_dense = K_free.toarray() if sp.issparse(K_free) else np.array(K_free)
+
+                    eigenvalues, eigenvectors_free = sl.eigh(K_dense, M_dense)
+
+                    # Same selection as shift-invert: the k modes nearest sigma
+                    keep = np.sort(np.argsort(np.abs(eigenvalues - sigma))[:k])
+                    eigenvalues = eigenvalues[keep]
+                    eigenvectors_free = eigenvectors_free[:, keep]
+
+                except Exception as e2:
+                    pr.warning("No eigenmodes: both eigenvalue solvers failed",
+                               context=(subject, label), exc=e2)
+                    run.fail("no eigenmodes")
+                    return np.array([]), np.zeros((n_dof_full, 0))
 
         # Expand eigenvectors to full DOF space
         n_vecs = eigenvectors_free.shape[1]
@@ -471,7 +469,8 @@ class EigenMixinBase:
                 raw_eigs, raw_vecs = self._compute_eigenpairs_sparse(
                     M, K, free_dofs, n_dof,
                     n_modes=n_modes or 50,
-                    sigma=sigma
+                    sigma=sigma,
+                    label='' if len(available_domains) == 1 or d == 'global' else d
                 )
 
             eigs, vecs = self._filter_eigenpairs(
@@ -521,7 +520,8 @@ class EigenMixinBase:
                 self._eigenvalues_cache[d] = eigs
                 self._eigenvectors_cache[d] = vecs
             except Exception as e:
-                print(f"Warning: Could not compute eigenvectors for {d}: {e}")
+                pr.warning("A domain has no eigenmodes: computing them failed",
+                           context=(self._subject(), d), exc=e)
 
         if return_eigenvalues:
             return results_eigs, results_vecs
@@ -657,16 +657,9 @@ class EigenMixinBase:
         mesh = self._get_mesh_for_plotting(domain)
 
         if show_info:
-            print(f"\n{'=' * 60}")
-            print("Eigenmode Visualization")
-            print(f"{'=' * 60}")
-            print(f"Domain: {domain}")
-            print(f"Mode index: {mode_index}")
-            print(f"Resonant frequency: {frequency / 1e9:.6f} GHz")
-            pr.echo(f"Angular frequency ω: {2 * np.pi * frequency:.4e} rad/s")
-            print(f"Field type: {field_type}")
-            print(f"Component: {component}")
-            print(f"{'=' * 60}")
+            caption(f"{field_type} field of mode {mode_index}", self._subject(),
+                    f"{frequency / 1e9:.6g} GHz", '' if domain == 'global' else domain,
+                    '' if component == 'all' else component)
 
         # Select field type
         if field_type == 'E':
@@ -690,7 +683,9 @@ class EigenMixinBase:
         except ImportError:
             use_boundary = False
 
-        def draw_field(cf, label):
+        def draw_field(cf, label=''):
+            if label:
+                pr.echo(label)
             if use_boundary:
                 from ngsolve import BoundaryFromVolumeCF
                 _display_webgui_fallback(Draw(BoundaryFromVolumeCF(cf), mesh, **draw_kwargs))
@@ -698,31 +693,17 @@ class EigenMixinBase:
                 _display_webgui_fallback(Draw(cf, mesh, **draw_kwargs))
         # Plot based on component selection
         if component == 'all':
-            print(f"\nPlotting Real({field_label}):")
             draw_field(field_cf.real, f"Re({field_label})")
-
-            print(f"\nPlotting Imag({field_label}):")
             draw_field(field_cf.imag, f"Im({field_label})")
-
-            print(f"\nPlotting |{field_label}|:")
             draw_field(Norm(field_cf), f"|{field_label}|")
-
+        elif component == 'abs':
+            draw_field(Norm(field_cf))
+        elif component == 'real':
+            draw_field(field_cf.real)
+        elif component == 'imag':
+            draw_field(field_cf.imag)
         else:
-            if component == 'abs':
-                cf_plot = Norm(field_cf)
-                comp_label = f"|{field_label}|"
-            elif component == 'real':
-                cf_plot = field_cf.real
-                comp_label = f"Re({field_label})"
-            elif component == 'imag':
-                cf_plot = field_cf.imag
-                comp_label = f"Im({field_label})"
-            else:
-                cf_plot = field_cf
-                comp_label = field_label
-
-            print(f"\nPlotting {comp_label}:")
-            draw_field(cf_plot, comp_label)
+            draw_field(field_cf)
 
     def plot_eigenmodes(
             self,
@@ -760,10 +741,6 @@ class EigenMixinBase:
         if mode_indices is None:
             mode_indices = list(range(n_modes))
 
-        print(f"\n{'=' * 60}")
-        print(f"Plotting {len(mode_indices)} Eigenmodes")
-        print(f"{'=' * 60}")
-
         for idx in mode_indices:
             try:
                 self.plot_eigenmode(
@@ -777,7 +754,7 @@ class EigenMixinBase:
                     **kwargs
                 )
             except Exception as e:
-                print(f"Warning: Could not plot mode {idx}: {e}")
+                pr.warning(f"Mode {idx} was not drawn", context=self._subject(), exc=e)
 
     def print_eigenfrequencies(
             self,
@@ -800,18 +777,9 @@ class EigenMixinBase:
         min_eigenvalue : float, optional
             Threshold for static mode filtering
         """
-        available_domains = self._get_available_eigen_domains()
-
-        print("\n" + "=" * 70)
-        print("Eigenfrequencies")
-        print("=" * 70)
-
-        if domain is not None:
-            domains_to_show = [domain]
-        else:
-            domains_to_show = available_domains
-
-        for d in domains_to_show:
+        shown = [domain] if domain is not None else self._get_available_eigen_domains()
+        rows, notes = [], []
+        for d in shown:
             try:
                 eigs, _ = self.get_eigenvectors(
                     domain=d,
@@ -820,20 +788,16 @@ class EigenMixinBase:
                     n_modes=n_modes,
                     return_eigenvalues=True
                 )
-
-                freqs = np.sqrt(np.maximum(eigs, 0)) / (2 * np.pi)
-
-                print(f"\nDomain: {d}")
-                pr.echo(f"{'Index':<8} {'Frequency (GHz)':<18} {'ω² (rad²/s²)':<20}")
-                print("-" * 50)
-
-                for i, (f, e) in enumerate(zip(freqs, eigs)):
-                    print(f"{i:<8} {f / 1e9:<18.6f} {e:<20.4e}")
-
             except Exception as e:
-                print(f"\nDomain: {d} - Error: {e}")
-
-        print("=" * 70)
+                rows.append(Item(d, children=[pr.exception_item(e)]))
+                continue
+            freqs = np.sqrt(np.maximum(np.real(eigs), 0)) / (2 * np.pi)
+            modes = [Item(f"mode {i}", aside=f"{f / 1e9:.6f} GHz") for i, f in enumerate(freqs)]
+            if not modes:
+                notes.append(f"{d} has none.")
+            rows += modes if len(shown) == 1 else [Item(d, children=modes)]
+        pr.show(pr.Message(None, "Resonant frequencies", (self._subject(),), rows,
+                           note=" ".join(notes)))
 
     # =========================================================================
     # Figures of merit: external Q, R/Q, wall Q, peak fields, ...
@@ -1102,12 +1066,10 @@ class EigenMixinBase:
             groups = np.split(near, breaks) if len(near) else []
 
         found = []                          # (w, x, y0, closed mode, overlap, group)
-        t_start = t_said = time.time()
-        for g, group in enumerate(groups):
-            if time.time() - t_said > 10:       # a long call is not a hang: say where it is
-                t_said = time.time()
-                pr.milestone(f"  get_external_q: group {g + 1}/{len(groups)} of closed modes "
-                             f"({f_closed[group[0]] / 1e9:.4f} GHz), {t_said - t_start:.0f} s")
+        for g, group in enumerate(live.track(
+                groups, 'External Q', self._subject(),
+                label=lambda group: f"modes at {f_closed[group[0]] / 1e9:.4f} GHz",
+                summary=pr.plural(len(near), 'mode'))):
             f = float(np.mean(f_closed[group]))
             if same_everywhere is not None:
                 w, x, fit = match(V[:, group], *same_everywhere[:2])
@@ -1357,7 +1319,8 @@ class EigenMixinBase:
                     )
                     self._eigenvalues_cache[d] = eigs
                 except Exception as e:
-                    print(f"Warning: Could not compute eigenvalues for {d}: {e}")
+                    pr.warning("A domain has no eigenvalues: computing them failed",
+                               context=(self._subject(), d), exc=e)
 
         return self._eigenvalues_cache.copy()
 
@@ -1385,7 +1348,8 @@ class EigenMixinBase:
                     )
                     self._eigenvectors_cache[d] = vecs
                 except Exception as e:
-                    print(f"Warning: Could not compute eigenvectors for {d}: {e}")
+                    pr.warning("A domain has no eigenvectors: computing them failed",
+                               context=(self._subject(), d), exc=e)
 
         return self._eigenvectors_cache.copy()
 
@@ -1402,7 +1366,7 @@ class EigenMixinBase:
                 # Cache is already populated by get_eigenvectors, just flush to disk
                 self.save_eigenmodes(auto_compute=False)
             except Exception as e:
-                pr.warning(f"Failed to auto-save eigenmodes: {e}")
+                pr.warning("Could not save the eigenmodes", context=self._subject(), exc=e)
         return res
 
     def get_eigenvalues(self, **kwargs) -> Union[np.ndarray, Dict[str, np.ndarray]]:
@@ -1473,7 +1437,6 @@ class EigenMixinBase:
                     H5Serializer.save_dataset(grp, "eigenvalues", eigs_dict[d])
                     H5Serializer.save_dataset(grp, "eigenvectors", vecs_dict[d])
         
-        # pr.debug(f"Eigenmodes saved to {h5_file}")
 
     def load_eigenmodes(self, path: Union[str, Path, None] = None):
         """
@@ -1510,9 +1473,9 @@ class EigenMixinBase:
                         vecs = H5Serializer.load_dataset(group["eigenvectors"])
                         self._eigenvalues_cache[domain] = eigs
                         self._eigenvectors_cache[domain] = vecs
-            print(f"Eigenmodes loaded from {h5_file}")
+            pr.debug(f"eigenmodes loaded from {h5_file}")
         except Exception as e:
-            print(f"Warning: Could not load eigenmodes from {h5_file}: {e}")
+            pr.warning("Could not load the saved eigenmodes", context=str(h5_file), exc=e)
 
 
 # =============================================================================
@@ -1673,9 +1636,10 @@ class ROMEigenMixin(EigenMixinBase):
                 # This gives us the uncoupled reduced coordinates
                 # For now, just use the first domain's visualization
                 # TODO: Proper multi-domain field reconstruction
-                print("Warning: Global eigenmode visualization for multi-domain "
-                      "shows first domain only")
                 domain = self.domains[0]
+                pr.warning(f"The mode is shown in {domain} only", context=self._subject(),
+                           note="A reduced model of several domains has no field over all of "
+                                "them.")
 
                 # Extract portion of eigenvector for this domain
                 r_domain = self._r[domain]
@@ -1795,12 +1759,9 @@ class ConcatEigenMixin(EigenMixinBase):
                 if hasattr(self, '_compute_vector_scaling_factors'):
                     scales = self._compute_vector_scaling_factors(x_uncoupled)
                 else:
-                    import warnings
-                    warnings.warn(
-                        "Interface scaling not available (_compute_vector_scaling_factors missing). "
-                        "Eigenmode fields may show discontinuities at interfaces.",
-                        UserWarning, stacklevel=3
-                    )
+                    pr.warning("The field of the mode may jump where two parts meet",
+                               context=self._subject(),
+                               note="The parts are drawn without the factors that match them.")
                     scales = np.ones(self.n_structures, dtype=complex)
             else:
                 scales = np.ones(self.n_structures, dtype=complex)

@@ -31,8 +31,7 @@ Missing keys keep their defaults.
 
 ## Assign materials to the solids of a CAD model
 
-Name the solids as the STEP file labels them. The importer prints the labels it found
-(`STEP solids found: ...`); `geo.solid_labels` lists them again:
+Name the solids as the STEP file labels them. `geo.solid_labels` lists the labels:
 
 ```python
 geo = proj.import_geometry("line.step", name="line", unit="mm", auto_build=False)

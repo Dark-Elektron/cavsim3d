@@ -4,7 +4,7 @@ A pillbox cell (radius 100 mm, 100 mm long) with 30 mm of beam pipe (radius
 40 mm) on each side is added three times (``n=3``).  Repeated, the cell is a
 coupled part: it is solved once, on its own mesh, with the beam where it runs
 through it, and ``proj.fds.foms.concatenate()`` joins the three copies through
-their generalised scattering matrices ``s_tilde``.  A copy further along the
+their CSC-BEAM matrices ``s_csc``.  A copy further along the
 axis sees the beam later; its beam column carries the phase of its position.
 
 The same three cells glued into one mesh and solved in one piece give the
@@ -42,7 +42,7 @@ def main(fmin=1.10, fmax=1.20, nsamples=21, order=3, maxh=0.02, show=True):
     chain.add_beam('beam')                         # on the axis
     chain.generate_mesh(maxh=maxh)                 # curve order 4 with a beam
     chain.fds.solve(**cfg)                         # the cell once
-    joined = chain.fds.foms.concatenate()          # the copies through their S~
+    joined = chain.fds.foms.concatenate()          # the copies joined at their cuts
     z_chain = joined.beam_impedance()
     print(f"chain: {time.time() - t0:.0f} s, S~ labels {joined.tilde_labels[1]}")
 
@@ -82,7 +82,7 @@ def main(fmin=1.10, fmax=1.20, nsamples=21, order=3, maxh=0.02, show=True):
                                                     alpha=0.4)
         joined.plot_beam_impedance(ax=ax, label="three copies joined", marker="o",
                                    linestyle="none")
-        ax.set_title("Three pillbox cells: copies joined through S~ vs one piece")
+        ax.set_title("Three pillbox cells: copies joined vs one piece")
         plt.show()
     return chain, whole, imported
 

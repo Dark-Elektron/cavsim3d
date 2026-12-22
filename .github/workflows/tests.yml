@@ -26,7 +26,7 @@ jobs:
         # Pull requests run a quick lane (Linux and Windows, one Python, no
         # slow tests); pushes to the default branch run the full matrix.
         os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.9", "3.10", "3.11", "3.12", "3.13"]') }}
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.10", "3.11", "3.12", "3.13"]') }}
 
     steps:
       - uses: actions/checkout@v5
@@ -64,21 +64,14 @@ jobs:
           # ngsolve is NOT packaged on conda-forge -- only the stale, abandoned
           # `ngsolve` channel (6.2.2201, 2022) has it, hence the earlier
           # PackagesNotFoundInChannelsError. Use the official PyPI wheels:
-          # 6.2.2506 ships cp39-cp313 for linux/macOS/Windows and pulls in
-          # netgen-mesher, netgen-occt and the MKL runtime. pyproject.toml pins
-          # mkl<2026 because ngsolve links libmkl_rt.so.2 / mkl_rt.2.dll and
-          # mkl 2026 renamed those to .so.3 / mkl_rt.3.dll.
-          # NOTE: ngsolve >= 6.2.2606 requires Python >= 3.10; bumping the pin
-          # in pyproject.toml means dropping 3.9 from the matrix above.
+          # 6.2.2608 ships cp310-cp314 for linux/macOS/Windows (Python >= 3.10)
+          # and pulls in netgen-mesher, netgen-occt and its own OpenBLAS.
           pip install -e ".[dev]"
-          # Install the MKL runtime EXPLICITLY (not just as ngsolve's transitive
-          # dep). ngsolve/__init__.py preloads MKL via ctypes using
-          # importlib.metadata.files('mkl') / files('intel_openmp') and silently
-          # skips the whole preload on PackageNotFoundError. On Windows that
-          # skip is fatal: since Python 3.8 the loader ignores PATH for
-          # extension-module dependencies, so libngsolve.dll can only find
-          # mkl_rt.2.dll if it was preloaded. Naming both here guarantees the
-          # metadata exists.
+          # Install the MKL runtime EXPLICITLY. ngsolve 6.2.2608 no longer
+          # links MKL: its PARDISO (ngsolve.solvers.mkl_pardiso) finds mkl_rt
+          # at import through importlib.metadata.files('mkl'), and without the
+          # package every direct solve raises "MKL Pardiso is not available".
+          # intel-openmp provides the OpenMP runtime MKL threads with.
           if [ "$RUNNER_OS" != "macOS" ]; then
             pip install "mkl<2026" "intel-openmp<2026"
           fi
@@ -97,8 +90,17 @@ jobs:
                           print(f"    {s} exists={os.path.exists(f.locate())}")
               except md.PackageNotFoundError:
                   print(f"{pkg}: NOT INSTALLED")
+          import sys
           import ngsolve
           print("ngsolve", ngsolve.__version__, "imported OK")
+          if sys.platform != "darwin":
+              # the direct solver: PARDISO, loaded from the mkl package at import
+              from ngsolve import Mesh, H1, BilinearForm, grad, dx
+              from netgen.geom2d import unit_square
+              fes = H1(Mesh(unit_square.GenerateMesh(maxh=0.5)))
+              u, v = fes.TnT()
+              a = BilinearForm(grad(u) * grad(v) * dx + u * v * dx).Assemble()
+              print(type(a.mat.Inverse(inverse="pardiso")).__name__, "OK")
           PY
 
       - name: Lint

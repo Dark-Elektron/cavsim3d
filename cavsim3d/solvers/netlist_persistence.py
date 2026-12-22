@@ -616,7 +616,7 @@ def reduce_staged_section(project_root: Path, domain: str, template: dict,
                 "with store_snapshots=True.")
         snapshots = H5Serializer.load_dataset(fh["field_snapshots"])
     # with a beam: one basis for the port and the beam columns
-    # (docs/theory/beam_reduction.md §10.3)
+    # (docs/theory/beam_reduction.md §12.3)
     from cavsim3d.rom import beam_reduction as brom
     beam_in = brom.staged_beam_inputs(foms, domain)
     n_snapshots = int(np.shape(snapshots)[1])
