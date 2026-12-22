@@ -6,6 +6,7 @@
 
 ::: cavsim3d.solvers.frequency_domain.FrequencyDomainSolver
     options:
+      inherited_members: true
       members:
         - __init__
         - assemble_matrices
@@ -20,6 +21,7 @@
 
 ::: cavsim3d.solvers.frequency_domain.FrequencyDomainSolver
     options:
+      inherited_members: true
       members:
         - fom
         - foms
@@ -40,6 +42,7 @@
 
 ::: cavsim3d.solvers.frequency_domain.FrequencyDomainSolver
     options:
+      inherited_members: true
       members:
         - calculate_resonant_modes
         - get_eigenvalues
@@ -55,6 +58,7 @@
 
 ::: cavsim3d.solvers.frequency_domain.FrequencyDomainSolver
     options:
+      inherited_members: true
       members:
         - plot_s_parameters
         - plot_z_parameters
@@ -69,6 +73,7 @@
 
 ::: cavsim3d.solvers.frequency_domain.FrequencyDomainSolver
     options:
+      inherited_members: true
       members:
         - ports
         - all_ports
@@ -91,6 +96,7 @@
 
 ::: cavsim3d.solvers.concatenation.ConcatenatedSystem
     options:
+      inherited_members: true
       members:
         - __init__
         - define_connections
@@ -105,6 +111,7 @@
 
 ::: cavsim3d.solvers.concatenation.ConcatenatedSystem
     options:
+      inherited_members: true
       members:
         - has_solution
         - has_snapshots
@@ -122,6 +129,7 @@
 
 ::: cavsim3d.solvers.concatenation.ConcatenatedSystem
     options:
+      inherited_members: true
       members:
         - calculate_resonant_modes
         - get_eigenvalues
@@ -135,6 +143,7 @@
 
 ::: cavsim3d.solvers.concatenation.ConcatenatedSystem
     options:
+      inherited_members: true
       members:
         - n_ports
         - n_external_ports

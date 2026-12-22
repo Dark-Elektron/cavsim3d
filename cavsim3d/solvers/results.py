@@ -2139,7 +2139,7 @@ class NetlistFOMs(PipelineObject):
 
     def _copies(self) -> Dict[str, int]:
         """How many copies of each part the assembly holds."""
-        from cavsim3d.solvers.concatenation import netlist_instances
+        from cavsim3d.solvers.concat.netlist import netlist_instances
         out: Dict[str, int] = {}
         for _name, _key, base in netlist_instances(self._assembly):
             out[base] = out.get(base, 0) + 1
@@ -2359,8 +2359,9 @@ class NetlistFOMs(PipelineObject):
         other, checked mode by mode).  The result is saved in
         ``fds/foms/concat/``.
         """
-        from cavsim3d.solvers.concatenation import (ConcatenatedSystem, chain_placement,
-                                                    netlist_instances, netlist_joins)
+        from cavsim3d.solvers.concat.netlist import (chain_placement, netlist_instances,
+                                                     netlist_joins)
+        from cavsim3d.solvers.concatenation import ConcatenatedSystem
         fds = self._fds_ref
         setup = fds.beam_setup
         a = _beam.axis_index(setup.axis)
@@ -2566,7 +2567,7 @@ class NetlistROMs(PipelineObject):
         setup = fds.beam_setup if fds is not None else None
         if setup is None:
             return
-        from cavsim3d.solvers.concatenation import chain_placement
+        from cavsim3d.solvers.concat.netlist import chain_placement
         from cavsim3d.rom.beam_reduction import ReducedBeamJoin
         structures = concat.structures
         missing = sorted({getattr(s, 'base_domain', s.domain) for s in structures

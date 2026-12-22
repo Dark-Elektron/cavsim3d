@@ -4,7 +4,7 @@ import pytest
 
 from cavsim3d.core.constants import c0
 from cavsim3d.core.em_project import EMProject  # noqa: F401  (import order)
-from cavsim3d.solvers.concatenation import _n_propagating
+from cavsim3d.solvers.concat.netlist import _n_propagating
 
 R = 0.05
 
