@@ -83,7 +83,6 @@
     options:
       members:
         - is_assembly
-        - tag
         - size
         - centroid
         - components

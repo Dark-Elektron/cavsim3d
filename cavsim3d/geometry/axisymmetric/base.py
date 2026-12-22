@@ -135,7 +135,6 @@ class AxisymmetricGeometry(BaseGeometry):
         self._bc_explicitly_set = True
         self._ports = None
         self._boundaries = None
-        self.invalidate_tag()
 
     def generate_mesh(self, maxh=None, curve_order=None, curvaturesafety=None):
         """Mesh the solid. Arguments left out keep their previous values.
@@ -196,15 +195,7 @@ class AxisymmetricGeometry(BaseGeometry):
         ax.set_aspect('equal')
         return ax
 
-    # -- tagging / persistence ---------------------------------------------
-
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {'class': type(self).__name__,
-                **{k: v for k, v in self._init_params.items() if k != 'maxh'},
-                'bc': self.bc}
-
-    def _get_mesh_params(self) -> Dict[str, Any]:
-        return {**self._mesh_params, 'nv': self.mesh.nv if self.mesh else None}
+    # -- persistence -------------------------------------------------------
 
     @classmethod
     def _rebuild_from_history(cls, history: List[dict], project_path: Path,

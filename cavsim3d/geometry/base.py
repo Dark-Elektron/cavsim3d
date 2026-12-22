@@ -10,9 +10,6 @@ from ngsolve import Mesh, BND, Integrate, specialcf
 from netgen.occ import OCCGeometry, X, Y, Z
 from ngsolve.webgui import Draw
 
-from .component_registry import (
-    TaggableMixin, ComputeMethod
-)
 import cavsim3d.utils.printing as pr
 import cavsim3d.utils.progress as live
 from cavsim3d.utils.names import is_port_name
@@ -160,19 +157,8 @@ def _curve_with_fallback(mesh, order: int, known: Optional[int] = None, shape=No
     raise error
 
 
-class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
-    """
-    Abstract base class for all geometries with tagging support.
-    
-    Attributes
-    ----------
-    tag : ComponentTag
-        Unique identifier for this component configuration
-    compute_method : ComputeMethod
-        Method for computing solution (NUMERIC, ANALYTICAL, SEMI_ANALYTICAL)
-    custom_tag : str
-        User-defined tag for identification
-    """
+class BaseGeometry(ABC, pr.Viewable):
+    """Abstract base class for all geometries."""
 
     _AXIS_MAP = {'X': X, 'Y': Y, 'Z': Z}
     _AXIS_ORDER = ['X', 'Y', 'Z']
@@ -184,11 +170,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
         self._bc_explicitly_set = False
         self._ports = None
         self._boundaries = None
-        
-        # Tagging (from TaggableMixin)
-        self._tag = None
-        self._custom_tag = None
-        self._compute_method = ComputeMethod.NUMERIC
 
         # History system (unified across all geometry types)
         self._history: List[dict] = []
@@ -333,7 +314,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
         # Port/boundary lists are cached from the mesh; a new mesh invalidates them.
         self._ports = None
         self._boundaries = None
-        self.invalidate_tag()  # Mesh changed
 
         self._record('generate_mesh', maxh=maxh, curve_order=curve_order,
                      curvaturesafety=curvaturesafety, curve_order_reached=self.curve_order)
@@ -387,7 +367,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
             cfg[key] = d
         self._materials = cfg
         self._record('set_materials', material_config=material_config)
-        self.invalidate_tag()
         return self
 
     def get_material(self, domain_name: str) -> dict:
@@ -551,8 +530,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
         """Number of ports."""
         return len(self.ports)
 
-    # === Caching helpers ===
-    
     # === Keep all other methods from the original base.py ===
     # (define_ports, validate_boundaries, get_boundary_normal, etc.)
     
@@ -560,7 +537,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
         """Define port faces by axis position."""
         # [Same implementation as before]
         # ...
-        self.invalidate_tag()  # Ports changed
         return self
 
     def get_boundary_normal(self, boundary_label: str) -> Optional[np.ndarray]:
@@ -681,8 +657,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
                               f"{getattr(self, 'curve_order', 1)}")]
         else:
             items.append(pr.Item('mesh', aside='none yet'))
-        if self.custom_tag:
-            items.append(pr.Item('tag', aside=str(self.custom_tag)))
         items.append(pr.Item(''))
         items += [pr.Item(label, note='  '.join(f'`{n}`' for n in names))
                   for label, names in self._MEMBERS.items()]

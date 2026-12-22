@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 
 from cavsim3d.core.em_project import EMProject
-from cavsim3d.geometry.primitives import RectangularWaveguide
+from cavsim3d.geometry.primitives import CircularWaveguide, RectangularWaveguide
+from cavsim3d.utils.io_utils import strip_keys
 
 CFG = dict(fmin=1.8, fmax=2.4, nsamples=4, nportmodes=1, order=2)
 
@@ -83,6 +84,21 @@ def test_reopened_mesh_is_curved_to_the_order_it_reached(tmp_path, monkeypatch):
     old = EMProject("curved", base_dir=str(tmp_path))
     monkeypatch.setattr(old.fds, "_clear_results", lambda *a, **k: pytest.fail("re-solved"))
     old.fds.solve(config=CFG)
+
+
+@pytest.mark.parametrize("guide, arguments", [
+    (RectangularWaveguide, dict(a=0.1, L=0.06667, maxh=0.06)),
+    (CircularWaveguide, dict(radius=0.05, length=0.08, maxh=0.05)),
+])
+def test_a_waveguide_is_recorded_as_in_projects_saved_before(guide, arguments):
+    # solve() compares this record with the saved one (for a part of a chain, its hash).
+    # It keeps the entry of the removed compute_method option: without it, every project
+    # saved with a waveguide would be solved again.
+    record = strip_keys(guide(**arguments).get_history(), {"timestamp", "curve_order_reached"})
+    assert record == [
+        {"op": "generate_mesh", "maxh": arguments["maxh"], "curve_order": 3, "curvaturesafety": 2},
+        {"op": "__init__", **arguments, "compute_method": "numeric"},
+    ]
 
 
 def test_reopened_rom_keeps_port_modes(tmp_path):

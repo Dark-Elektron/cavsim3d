@@ -247,6 +247,13 @@ No version has been released yet. The entries compare with the code published on
 - The in-memory solution cache (`SolutionCache`, `get_global_cache()`) and the geometry
   methods for it, `cache_solution()`, `get_cached_solution()` and `has_cached_solution()`.
   Nothing stored solutions in it. Finished results are read from the project folder.
+- The `compute_method` option of `RectangularWaveguide` and `CircularWaveguide`, and
+  `supports_analytical`. No solver read the option: `'analytical'` gave the same
+  finite-element results as `'numeric'`. The closed-form S and Z of a guide are in
+  `cavsim3d.analytical` (`RWGAnalytical`, `CWGAnalytical`). Saved projects open and keep
+  their results.
+- The tags of a geometry (`tag`, `custom_tag`, `ComponentTag`), which identified it for the
+  solution cache.
 - The Dockerfile, which no workflow used.
 
 ### Fixed

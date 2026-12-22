@@ -43,10 +43,6 @@ class Coax(BaseGeometry):
         self.geo.mat("vacuum")
         self.bc = "default"
 
-    @property
-    def supports_analytical(self):
-        return False
-
 
 def main(maxh=0.0008, shift_factor=1.0):
     geo = Coax(maxh=maxh)

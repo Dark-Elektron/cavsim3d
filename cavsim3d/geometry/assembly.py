@@ -1,5 +1,5 @@
 # assembly.py
-"""Assembly class with hierarchical support, multi-solid output, and solution caching."""
+"""Assembly class with hierarchical support and multi-solid output."""
 
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -20,9 +20,6 @@ from .base import BaseGeometry, _display_webgui_fallback
 
 if TYPE_CHECKING:
     from cavsim3d.core.reuse import ImportedModel
-from .component_registry import (
-    ComponentTag
-)
 import cavsim3d.utils.printing as pr
 from cavsim3d.utils.views import table
 from cavsim3d.utils.names import is_port_name
@@ -123,11 +120,6 @@ class ComponentEntry:
     def is_assembly(self) -> bool:
         """Check if this entry contains a sub-assembly."""
         return isinstance(self.geometry, Assembly)
-    
-    @property
-    def tag(self) -> ComponentTag:
-        """Get tag of underlying geometry/assembly."""
-        return self.geometry.tag
     
     @property
     def size(self) -> Tuple[float, float, float]:
@@ -404,7 +396,6 @@ class Assembly(BaseGeometry):
         
         self._layout_computed = False
         self._is_built = False
-        self.invalidate_tag()
         self._record(
             'add',
             name=name,
@@ -577,7 +568,6 @@ class Assembly(BaseGeometry):
         )
         self._layout_computed = False
         self._is_built = False
-        self.invalidate_tag()
         self._record(
             'replace',
             ref=ref,
@@ -616,7 +606,6 @@ class Assembly(BaseGeometry):
         self._main_axis_is_default = False
         self._layout_computed = False
         self._is_built = False
-        self.invalidate_tag()
         self._record('set_main_axis', axis=axis)
         return self
 
@@ -734,7 +723,6 @@ class Assembly(BaseGeometry):
         
         self._layout_computed = False
         self._is_built = False
-        self.invalidate_tag()
         
         self._record('remove', ref=ref)
         
@@ -1825,37 +1813,9 @@ class Assembly(BaseGeometry):
             self.print_port_info()
 
     # =========================================================================
-    # Tagging and Cache Support
+    # Repeated parts
     # =========================================================================
-    
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        """Get parameters for tag computation."""
-        component_tags = {}
-        for key, entry in self._components.items():
-            component_tags[key] = {
-                'tag_hash': entry.tag.full_hash,
-                'base_name': entry.base_name,
-                'transform': {
-                    'translation': entry.transform.translation,
-                    'rotation': entry.transform.rotation
-                }
-            }
-        
-        return {
-            'class': 'Assembly',
-            'main_axis': self.main_axis,
-            'components': component_tags,
-            'order': list(self._component_order),
-            'identical_groups': self.get_identical_components()
-        }
-    
-    def _get_mesh_params(self) -> Dict[str, Any]:
-        """Get mesh parameters for tag computation."""
-        return {
-            'maxh': getattr(self, 'maxh', None),
-            'component_count': len(self._components)
-        }
-    
+
     def get_solver_optimization_info(self) -> Dict[str, Any]:
         """
         Get information for solver optimization.
