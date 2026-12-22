@@ -87,11 +87,6 @@ class Bellows(AxisymmetricGeometry):
         self._finish_init(maxh, dict(N_conv=self.N_conv, **self.parameters,
                                      chain=self.chain, spacing=spacing, maxh=maxh))
 
-    @property
-    def corrugated_length(self) -> float:
-        """Axial length of the corrugated run (excluding the end pipes), in ``unit``."""
-        return self.N_conv * self.parameters['L_p']
-
     def _layout(self):
         """Per-period lengths in ``unit``: ``(w_root, w_crest, flank_dz, (d_root, d_crest))``."""
         p = self.parameters

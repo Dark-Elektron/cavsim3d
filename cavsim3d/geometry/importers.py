@@ -1266,38 +1266,6 @@ class OCCImporter(BaseGeometry):
         self._fix_renderer_grid_euler(rnd)
 
 
-    def show_planes_only(self, **kwargs):
-        """
-        Display only the splitting planes.
-
-        Parameters
-        ----------
-        **kwargs
-            Arguments passed to JupyterRenderer
-
-        Returns
-        -------
-        renderer
-            JupyterRenderer instance
-        """
-        if not self._planes:
-            raise ValueError("No splitting planes added.")
-
-        rnd = _jupyter_renderer()
-
-        for i, plane in enumerate(self._planes):
-            rnd.DisplayShape(
-                plane.Shape(),
-                render_edges=True,
-            )
-            # Print plane info
-            c1, c2 = self._plane_corners[i]
-            pr.echo(f"Plane {i+1}: z = {c1[2]:.4f}")
-
-        rnd.Display()
-        self._fix_renderer_grid_euler(rnd)
-        return rnd
-
     def show_split_preview(self, **kwargs):
         """
         Preview the geometry with planes before splitting.
@@ -1350,41 +1318,6 @@ class OCCImporter(BaseGeometry):
             )
 
         _display_webgui_fallback(scene)
-
-    def show_colored_solids(self, maxh: Optional[float] = None, **kwargs):
-        """
-        Build geometry with colored solids and display.
-
-        Useful for visualizing split geometry in NGSolve.
-
-        Parameters
-        ----------
-        maxh : float, optional
-            Mesh size for visualization
-        **kwargs
-            Arguments passed to Draw
-        """
-        if self._occ_shape is None:
-            raise RuntimeError("No OCC shape loaded.")
-
-        # Transfer from PythonOCC to netgen.occ via BREP
-        occ_geo = self._pyocc_to_netgen(self._occ_shape)
-
-        if hasattr(occ_geo, 'solids') and len(occ_geo.solids) > 1:
-            geo = Glue([solid for solid in occ_geo.solids])
-            n_solids = len(geo.solids)
-
-            colors = generate_distinct_colors(n_solids)
-            for i, solid in enumerate(geo.solids):
-                solid.mat(f"cell_{i+1}")
-                # Convert to 0-1 range for netgen
-                solid.faces.col = colors[i]
-
-            pr.info(f"{n_solids} solids shown")
-        else:
-            geo = occ_geo.shape
-
-        NetgenDraw(geo, **kwargs)
 
     # ==================== GEOMETRY INFO ====================
 
@@ -2539,30 +2472,6 @@ class OCCImporter(BaseGeometry):
 
         return self
 
-    def color_solids(self) -> 'OCCImporter':
-        """
-        Apply distinct colors to each solid in the geometry.
-
-        Returns
-        -------
-        self : OCCImporter
-        """
-        if self.geo is None:
-            raise ValueError("Geometry not built. Call build() first.")
-
-        try:
-            solids = self.geo.solids
-            n_solids = len(solids)
-            colors = generate_distinct_colors(n_solids)
-
-            for i, solid in enumerate(solids):
-                solid.faces.col = colors[i]
-
-        except AttributeError:
-            pass                                    # a single solid keeps its colour
-
-        return self
-
     # ==================== MATERIAL ASSIGNMENT ====================
 
     def set_materials(self, material_config: Dict[str, dict]) -> 'OCCImporter':
@@ -3007,162 +2916,6 @@ class OCCImporter(BaseGeometry):
         return dict(self._materials)
 
     # ==================== PARTS INVENTORY ====================
-
-    def save_parts_inventory(
-            self,
-            save_dir: Optional[str] = None,
-            ncols: int = 4,
-            figsize_per_cell: Tuple[float, float] = (4, 4),
-            deflection: float = 0.1,
-            elev: float = 30,
-            azim: float = 45,
-    ) -> str:
-        """
-        Generate and save a parts inventory image showing each solid with its label.
-
-        Parameters
-        ----------
-        save_dir : str, optional
-            Directory to save the image. Defaults to ``geometry/`` next to the
-            STEP file.
-        ncols : int
-            Number of columns in the grid.
-        figsize_per_cell : tuple
-            (width, height) per subplot cell in inches.
-        deflection : float
-            Mesh deflection for triangulation quality.
-        elev, azim : float
-            3D view angles.
-
-        Returns
-        -------
-        str
-            Path to the saved image file.
-        """
-        try:
-            import matplotlib.pyplot as plt
-            from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-            from OCC.Core.BRepMesh import BRepMesh_IncrementalMesh
-            from OCC.Core.BRep import BRep_Tool
-            from OCC.Core.TopLoc import TopLoc_Location
-        except ImportError as e:
-            pr.warning("The picture of the parts cannot be drawn", exc=e)
-            return ""
-
-        if self._occ_shape is None:
-            raise RuntimeError("No OCC shape loaded.")
-
-        solids = get_solids(self._occ_shape)
-        n = len(solids)
-        if n == 0:
-            pr.warning("There are no solids to draw")
-            return ""
-
-        # Determine labels
-        labels = []
-        for i in range(n):
-            if i < len(self._solid_labels):
-                labels.append(self._solid_labels[i])
-            else:
-                labels.append(f"solid_{i+1}")
-
-        nrows = int(np.ceil(n / ncols))
-        fig = plt.figure(figsize=(figsize_per_cell[0] * ncols,
-                                   figsize_per_cell[1] * nrows))
-
-        colors = generate_distinct_colors(n)
-
-        for idx, solid in enumerate(solids):
-            # Triangulate
-            mesh_inc = BRepMesh_IncrementalMesh(solid, deflection, False, 0.5, True)
-            mesh_inc.Perform()
-
-            vertices = []
-            triangles = []
-            vertex_offset = 0
-
-            explorer = TopExp_Explorer(solid, TopAbs_FACE)
-            while explorer.More():
-                face = explorer.Current()
-                loc = TopLoc_Location()
-                triangulation = BRep_Tool.Triangulation(face, loc)
-
-                if triangulation is not None:
-                    trsf = loc.Transformation()
-                    for i in range(1, triangulation.NbNodes() + 1):
-                        node = triangulation.Node(i)
-                        node.Transform(trsf)
-                        vertices.append([node.X(), node.Y(), node.Z()])
-                    for i in range(1, triangulation.NbTriangles() + 1):
-                        tri = triangulation.Triangle(i)
-                        n1, n2, n3 = tri.Get()
-                        triangles.append([
-                            n1 - 1 + vertex_offset,
-                            n2 - 1 + vertex_offset,
-                            n3 - 1 + vertex_offset
-                        ])
-                    vertex_offset += triangulation.NbNodes()
-
-                explorer.Next()
-
-            ax_plot = fig.add_subplot(nrows, ncols, idx + 1, projection='3d')
-
-            if vertices and triangles:
-                verts = np.array(vertices)
-                tris = np.array(triangles)
-
-                center = (verts.max(axis=0) + verts.min(axis=0)) / 2
-                verts_c = verts - center
-                extent = (verts.max(axis=0) - verts.min(axis=0)).max()
-                if extent > 0:
-                    verts_c = verts_c / extent
-
-                tri_verts = verts_c[tris]
-                poly = Poly3DCollection(tri_verts, alpha=0.85)
-                poly.set_facecolor(colors[idx])
-                poly.set_edgecolor((0.2, 0.2, 0.2, 0.3))
-                poly.set_linewidth(0.1)
-                ax_plot.add_collection3d(poly)
-                ax_plot.set_xlim(-0.6, 0.6)
-                ax_plot.set_ylim(-0.6, 0.6)
-                ax_plot.set_zlim(-0.6, 0.6)
-            else:
-                ax_plot.text2D(0.5, 0.5, "No mesh", ha='center', va='center',
-                              transform=ax_plot.transAxes)
-
-            ax_plot.set_box_aspect([1, 1, 1])
-            ax_plot.set_axis_off()
-            ax_plot.view_init(elev=elev, azim=azim)
-
-            # Title
-            parts = labels[idx].split('/')
-            short_name = parts[-1]
-            path = '/'.join(parts[:-1])
-            if len(path) > 30:
-                path = '...' + path[-27:]
-            ax_plot.set_title(f"[{idx}] {short_name}\n{path}",
-                              fontsize=8, fontweight='bold', pad=2)
-
-        # Hide empty subplots
-        for idx in range(n, nrows * ncols):
-            fig.add_subplot(nrows, ncols, idx + 1).set_visible(False)
-
-        basename = os.path.splitext(os.path.basename(self.filepath))[0]
-        plt.suptitle(f"Parts Inventory: {basename} — {n} solids",
-                     fontsize=14, fontweight='bold', y=1.02)
-        plt.tight_layout()
-
-        # Determine save path
-        if save_dir is None:
-            save_dir = os.path.join(os.path.dirname(self.filepath), 'geometry')
-        os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, f"{basename}_parts_inventory.png")
-
-        plt.savefig(save_path, dpi=150, bbox_inches='tight',
-                    facecolor='white', edgecolor='none')
-        plt.close(fig)
-        live.line('Picture of the parts', str(save_path))
-        return save_path
 
     @property
     def n_solids(self) -> int:

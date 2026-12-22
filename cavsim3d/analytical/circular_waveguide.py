@@ -143,12 +143,6 @@ class CWGAnalytical(PlotMixin):
 
         return cls._bessel_derivative_zeros_cache[key]
 
-    @classmethod
-    def clear_cache(cls) -> None:
-        """Clear the Bessel zeros cache."""
-        cls._bessel_zeros_cache.clear()
-        cls._bessel_derivative_zeros_cache.clear()
-
     # =========================================================================
     # Cutoff Properties
     # =========================================================================
@@ -246,10 +240,6 @@ class CWGAnalytical(PlotMixin):
 
         return Z
 
-    def wave_impedance_TE11(self, freq: Union[float, np.ndarray]) -> np.ndarray:
-        """Wave impedance for fundamental TE11 mode."""
-        return self.wave_impedance(freq, mode_type='TE', n=1, m=1)
-
     # =========================================================================
     # Propagation Constant
     # =========================================================================
@@ -294,10 +284,6 @@ class CWGAnalytical(PlotMixin):
             kz = omega * eps0 * Z
 
         return kz
-
-    def propagation_constant_TE11(self, freq: Union[float, np.ndarray]) -> np.ndarray:
-        """Propagation constant for fundamental TE11 mode."""
-        return self.propagation_constant(freq, mode_type='TE', n=1, m=1)
 
     # =========================================================================
     # Z-Parameters
@@ -430,14 +416,6 @@ class CWGAnalytical(PlotMixin):
             'mode': f'{mode_type}{n}{m}'
         }
 
-    def s_parameters_TE11(
-        self,
-        freq: Union[float, np.ndarray],
-        Z0_ref: Union[float, np.ndarray, str] = 'Zw'
-    ) -> Dict[str, np.ndarray]:
-        """S-parameters for fundamental TE11 mode."""
-        return self.s_parameters(freq, Z0_ref, mode_type='TE', n=1, m=1)
-
     def s_parameters_matched(
         self,
         freq: Union[float, np.ndarray],
@@ -526,10 +504,6 @@ class CWGAnalytical(PlotMixin):
             'frequencies': freq.real,
             'mode': f'{mode_type}{n}{m}'
         }
-
-    def abcd_parameters_TE11(self, freq: Union[float, np.ndarray]) -> Dict[str, np.ndarray]:
-        """ABCD parameters for fundamental TE11 mode."""
-        return self.abcd_parameters(freq, mode_type='TE', n=1, m=1)
 
     # =========================================================================
     # Eigenfrequencies
@@ -942,16 +916,6 @@ class CWGAnalytical(PlotMixin):
 
         modes.sort(key=lambda x: x['fc'])
         return modes
-
-    def print_cutoff_frequencies(self, n_max: int = 5, m_max: int = 5) -> None:
-        """Print table of cutoff frequencies."""
-        modes = self.list_cutoff_frequencies(n_max, m_max)
-        table('Cutoff frequencies of the circular waveguide',
-              (f"radius {self.radius*1e3:.1f} mm",),
-              ('mode', 'cutoff [GHz]', 'wavelength [mm]', 'kc [rad/m]'),
-              [(m['label'], f"{m['fc']:.4f}", f"{c0 / (m['fc'] * 1e9) * 1e3:.2f}",
-                f"{m['kc']:.4f}") for m in modes[:15]],
-              [f"fundamental mode: TE11, {self.fc:.4f} GHz"])
 
     # =========================================================================
     # PlotMixin interface — lazy compute + required properties

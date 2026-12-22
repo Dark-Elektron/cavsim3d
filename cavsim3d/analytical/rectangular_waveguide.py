@@ -5,7 +5,6 @@ from typing import Dict, Union, List, Tuple, Optional
 from cavsim3d.core.constants import c0, mu0, Z0
 import itertools
 from cavsim3d.utils.plot_mixin import PlotMixin
-from collections import defaultdict
 from cavsim3d.utils.views import table
 
 
@@ -372,109 +371,6 @@ class RWGAnalytical(PlotMixin):
         else:
             return modes
 
-    def port_eigenmodes_by_type(
-        self,
-        n_modes: int = 10,
-        max_index: int = 10
-    ) -> Dict[str, List[Dict]]:
-        """Compute port eigenmodes grouped by type (TE and TM)."""
-        te_modes, tm_modes = [], []
-
-        for m in range(max_index + 1):
-            for n in range(max_index + 1):
-                if m == 0 and n == 0:
-                    continue
-
-                kc = self.cutoff_wavenumber(m, n)
-                fc_hz = c0 * kc / (2 * np.pi)
-                fc_ghz = fc_hz / 1e9
-                base = {
-                    'm': m, 'n': n, 'kc': kc,
-                    'fc': fc_ghz,
-                    'lambda_c': c0 / fc_hz if fc_hz > 0 else np.inf
-                }
-
-                te = {**base, 'label': f'TE{m}{n}', 'type': 'TE'}
-                te_modes.append(te)
-
-                if m >= 1 and n >= 1:
-                    tm = {**base, 'label': f'TM{m}{n}', 'type': 'TM'}
-                    tm_modes.append(tm)
-
-        te_modes.sort(key=lambda x: (x['fc'], x['m'], x['n']))
-        tm_modes.sort(key=lambda x: (x['fc'], x['m'], x['n']))
-
-        return {'TE': te_modes[:n_modes], 'TM': tm_modes[:n_modes]}
-
-    def get_port_mode_wave_impedance(
-        self,
-        m: int,
-        n: int,
-        mode_type: str,
-        freq: Union[float, np.ndarray]
-    ) -> np.ndarray:
-        """
-        Compute wave impedance for a specific port mode at given frequency.
-
-        TE: Z_TE = s * Z0 / sqrt(s^2 + ωc^2)
-        TM: Z_TM = Z0 * sqrt(s^2 + ωc^2) / s
-
-        Parameters
-        ----------
-        freq : float or ndarray
-            Frequency [GHz]
-        """
-        freq = np.atleast_1d(freq).astype(complex)
-        freq_hz = freq * 1e9  # Convert GHz to Hz
-        wc = self.cutoff_wavenumber(m, n) * c0
-        s = 1j * 2 * np.pi * freq_hz
-        sqrt_term = np.sqrt(s**2 + wc**2)
-
-        if mode_type.upper() == 'TE':
-            return s * Z0 / sqrt_term
-        elif mode_type.upper() == 'TM':
-            return Z0 * sqrt_term / s
-        else:
-            raise ValueError(f"Unknown mode type: {mode_type}")
-
-    def get_port_mode_propagation_constant(
-        self,
-        m: int,
-        n: int,
-        freq: Union[float, np.ndarray]
-    ) -> np.ndarray:
-        """
-        Compute propagation constant for a specific port mode.
-
-        β = sqrt((ω/c)^2 - kc^2)  [real above cutoff, imaginary below]
-
-        Parameters
-        ----------
-        freq : float or ndarray
-            Frequency [GHz]
-        """
-        freq = np.atleast_1d(freq).astype(complex)
-        freq_hz = freq * 1e9  # Convert GHz to Hz
-        wc = self.cutoff_wavenumber(m, n) * c0
-        s = 1j * 2 * np.pi * freq_hz
-        return np.sqrt(s**2 + wc**2) / c0
-
-    def print_port_eigenmodes(self, n_modes: int = 20, max_index: int = 10) -> None:
-        """Print a formatted table of port eigenmodes."""
-        modes = self.port_eigenmodes(n_modes=n_modes, max_index=max_index)
-
-        groups = defaultdict(list)
-        for mode in modes:
-            groups[round(mode['fc'], 6)].append(mode['label'])
-        same = [f"{', '.join(labels)} ({fc:.4f} GHz)"
-                for fc, labels in sorted(groups.items()) if len(labels) > 1]
-        table('Port modes of the rectangular waveguide',
-              (f"a {self.a*1e3:.2f} mm", f"b {self.b*1e3:.2f} mm"),
-              ('rank', 'mode', '(m,n)', 'cutoff [GHz]', 'kc [rad/m]', 'wavelength [mm]'),
-              [(i, m['label'], f"({m['m']},{m['n']})", f"{m['fc']:.4f}", f"{m['kc']:.4f}",
-                f"{m['lambda_c'] * 1e3:.2f}") for i, m in enumerate(modes, 1)],
-              ["with the same cutoff: " + " · ".join(same)] if same else ())
-
     # =========================================================================
     # Cavity eigenfrequency methods (3D resonant modes)
     # =========================================================================
@@ -656,22 +552,6 @@ class RWGAnalytical(PlotMixin):
             'kx': kx, 'ky': ky, 'kz': kz,
             'wavelength_m': c0 / f_hz if f_hz > 0 else np.inf,
             'cutoff_wavelength_m': c0 / fc_hz if fc_hz > 0 else np.inf,
-        }
-
-    def get_port_mode_info(self, m: int, n: int, mode_type: str = 'TE') -> Dict:
-        """Get detailed information about a specific port (2D) mode."""
-        kc = self.cutoff_wavenumber(m, n)
-        fc_hz = c0 * kc / (2 * np.pi)
-        lc = c0 / fc_hz if fc_hz > 0 else np.inf
-
-        return {
-            'mode_type': mode_type,
-            'indices': (m, n),
-            'label': f"{mode_type}{m}{n}",
-            'kc': kc,
-            'fc': fc_hz / 1e9,  # GHz
-            'lambda_c_m': lc,
-            'lambda_c_mm': lc * 1e3,
         }
 
     def print_eigenfrequencies(self, n_modes: int = 20, max_index: int = 10) -> None:
@@ -938,28 +818,4 @@ def print_eigenfrequency_comparison(
           (f"a {a*1e3:.1f} mm", f"b {b_str} mm", f"length {L*1e3:.1f} mm"),
           ('index', 'computed [GHz]', 'analytical [GHz]', 'modes', 'error [%]'),
           [(i, f"{m['fem_freq']:.4f}", f"{m['anal_freq']:.4f}", m['mode'],
-            f"{m['error']*100:.2f}") for i, m in sorted(matches.items())], notes)
-
-
-def print_port_eigenmode_comparison(
-    fem_cutoffs: np.ndarray,
-    a: float,
-    b: float = None,
-    n_modes: int = 20
-) -> None:
-    """Print a formatted comparison of FEM and analytical port eigenmodes."""
-    b_val = b if b is not None else a / 2
-    matches, errors, unmatched = compare_port_eigenmodes(fem_cutoffs, a, b, n_modes)
-
-    notes = []
-    if len(unmatched) > 0:
-        notes.append("without an analytical match: " + ", ".join(
-            f"{fem_cutoffs[i]:.4f} GHz (index {i})" for i in unmatched[:10]))
-    if len(errors) > 0:
-        notes.append(f"{len(errors)} of {len(fem_cutoffs)} modes matched · mean error "
-                     f"{np.mean(errors)*100:.2f}% · largest {np.max(errors)*100:.2f}%")
-    table('Port modes, computed and analytical',
-          (f"a {a*1e3:.2f} mm", f"b {b_val*1e3:.2f} mm"),
-          ('index', 'computed [GHz]', 'analytical [GHz]', 'mode', '(m,n)', 'error [%]'),
-          [(i, f"{m['fem_fc']:.4f}", f"{m['anal_fc']:.4f}", m['mode'], f"({m['m']},{m['n']})",
             f"{m['error']*100:.2f}") for i, m in sorted(matches.items())], notes)

@@ -2598,24 +2598,6 @@ class PortEigenmodeSolver(pr.Viewable):
                 info[port]['radius'] = geom.radius
         return info
 
-    def get_port_wave_impedance_matrix_with_info(self, freq: float) -> Tuple[np.ndarray, List[Dict]]:
-        impedances = []
-        mode_info = []
-        for port in sorted(self.port_modes.keys()):
-            for mode in sorted(self.port_modes[port].keys()):
-                Zw = self.get_port_wave_impedance(port, mode, freq)
-                impedances.append(Zw)
-                mode_info.append({
-                    'port': port,
-                    'mode': mode,
-                    'type': self.port_mode_types[port][mode],
-                    'Z': Zw,
-                    'indices': self.port_mode_indices.get(port, {}).get(mode),
-                    'polarization_deg': np.degrees(self.port_mode_polarizations.get(port, {}).get(mode, 0)) % 360,
-                    'degeneracy': self.port_mode_degeneracies.get(port, {}).get(mode, 1)
-                })
-        return np.diag(impedances), mode_info
-
     def get_num_modes(self, port: str) -> int:
         return len(self.port_modes.get(port, {}))
 

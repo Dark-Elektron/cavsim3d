@@ -182,11 +182,6 @@ class CachedSolution:
     created_at: datetime = field(default_factory=datetime.now)
     metadata: Dict[str, Any] = field(default_factory=dict)
     
-    @property
-    def age_seconds(self) -> float:
-        return (datetime.now() - self.created_at).total_seconds()
-
-
 class SolutionCache:
     """
     Cache for computed solutions.

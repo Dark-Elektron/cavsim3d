@@ -94,14 +94,6 @@ class SpectrumComparison:
             return np.empty(0)
         return self.abs_err / np.abs(self.matched[:, 1])
 
-    def matched_in_band(self, lo: float, hi: float) -> np.ndarray:
-        """Matched pairs whose computed frequency is in [lo, hi]."""
-        if self.matched.size == 0:
-            return np.empty((0, 2))
-        sel = (self.matched[:, 0] >= lo) & (self.matched[:, 0] <= hi)
-        return self.matched[sel]
-
-
 def compare_spectra(
     computed,
     reference,

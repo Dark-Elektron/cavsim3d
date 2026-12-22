@@ -275,20 +275,6 @@ class ProjectManager:
             json.dump(data, f, indent=4, cls=NumpyEncoder)
 
     @staticmethod
-    def save_config(path: Path, config: Dict[str, Any]):
-        """Save project configuration to JSON."""
-        ProjectManager.save_json(path, config, filename="config.json")
-
-    @staticmethod
-    def load_config(path: Path) -> Dict[str, Any]:
-        """Load project configuration from JSON."""
-        config_path = path / "config.json"
-        if not config_path.exists():
-            return {}
-        with open(config_path, "r") as f:
-            return json.load(f)
-
-    @staticmethod
     def save_ngs_mesh(path: Path, mesh: 'ngsolve.Mesh'):
         """Save NGSolve mesh to file using pickle."""
         if ngs is None or mesh is None:

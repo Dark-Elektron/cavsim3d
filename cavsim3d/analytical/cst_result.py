@@ -368,16 +368,6 @@ class CSTResult(PlotMixin):
                 if row < n_total and col < n_total:
                     self._Y_matrix[:, row, col] = y_data
 
-    @property
-    def Y_dict(self) -> Dict[str, np.ndarray]:
-        """Y-parameters as dict: key → complex array."""
-        return self._Y_dict or {}
-
-    @property
-    def Y_matrix(self) -> np.ndarray:
-        """Y-parameter matrix: (n_freqs, n_ports*n_modes, n_ports*n_modes)."""
-        return self._Y_matrix
-
     def _compute_z_from_s(self) -> None:
         """Compute Z-parameters from S-parameters using reference impedance."""
         if not self._S_dict:
@@ -460,11 +450,6 @@ class CSTResult(PlotMixin):
         return self._Z_matrix
 
     @property
-    def available_parameters(self) -> List[str]:
-        """List of available S-parameter keys."""
-        return self._available_params.copy()
-
-    @property
     def n_ports(self) -> int:
         """Number of ports."""
         return self._n_ports
@@ -477,56 +462,6 @@ class CSTResult(PlotMixin):
     # ------------------------------------------------------------------
     # Utility methods
     # ------------------------------------------------------------------
-
-    def get_s_parameter(self, port_i: int, mode_i: int,
-                        port_j: int, mode_j: int) -> np.ndarray:
-        """
-        Get a specific S-parameter by port/mode indices.
-
-        Parameters
-        ----------
-        port_i, mode_i : int
-            Output port and mode (1-indexed).
-        port_j, mode_j : int
-            Input port and mode (1-indexed).
-
-        Returns
-        -------
-        np.ndarray
-            Complex S-parameter vs frequency.
-        """
-        key = f"{port_i}({mode_i}){port_j}({mode_j})"
-        if key not in self._S_dict:
-            raise KeyError(
-                f"S-parameter {key} not found. "
-                f"Available: {self._available_params}"
-            )
-        return self._S_dict[key]
-
-    def get_z_parameter(self, port_i: int, mode_i: int,
-                        port_j: int, mode_j: int) -> np.ndarray:
-        """
-        Get a specific Z-parameter by port/mode indices.
-
-        Parameters
-        ----------
-        port_i, mode_i : int
-            Output port and mode (1-indexed).
-        port_j, mode_j : int
-            Input port and mode (1-indexed).
-
-        Returns
-        -------
-        np.ndarray
-            Complex Z-parameter vs frequency.
-        """
-        key = f"{port_i}({mode_i}){port_j}({mode_j})"
-        if key not in self.Z_dict:
-            raise KeyError(
-                f"Z-parameter {key} not found. "
-                f"Available: {list(self.Z_dict.keys())}"
-            )
-        return self.Z_dict[key]
 
     def interpolate_to(
         self,

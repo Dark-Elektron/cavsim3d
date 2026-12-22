@@ -25,7 +25,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from cavsim3d.utils.printing import echo
 
 # Canonical category order for reporting.
 _CATEGORY_ORDER = ["FOM", "ROM", "CONCAT", "GENERAL"]
@@ -179,9 +178,6 @@ class TimingRegistry:
                     return e["seconds"] / n
         return None
 
-    def print_summary(self, title: str = "TIMING SUMMARY") -> None:
-        echo(self.summary(title))
-
     # ------------------------------------------------------------- persistence
     def save(self, path: Union[str, Path]) -> None:
         path = Path(path)
@@ -213,9 +209,3 @@ def get_timing_registry() -> TimingRegistry:
     if _registry is None:
         _registry = TimingRegistry()
     return _registry
-
-
-def set_timing_registry(registry: Optional[TimingRegistry]) -> None:
-    """Replace the shared timing registry (use ``None`` to reset)."""
-    global _registry
-    _registry = registry

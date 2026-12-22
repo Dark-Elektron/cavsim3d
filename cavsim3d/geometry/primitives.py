@@ -113,11 +113,6 @@ class RectangularWaveguide(BaseGeometry):
         from cavsim3d.core.constants import c0
         return c0 / (2 * self.a)
 
-    @property
-    def cutoff_wavenumber_TE10(self) -> float:
-        """Cutoff wavenumber for TE10 mode [rad/m]."""
-        return np.pi / self.a
-
     def get_dimensions(self) -> dict:
         return {'a': self.a, 'b': self.b, 'L': self.L}
     

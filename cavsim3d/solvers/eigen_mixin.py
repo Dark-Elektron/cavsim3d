@@ -705,57 +705,6 @@ class EigenMixinBase:
         else:
             draw_field(field_cf)
 
-    def plot_eigenmodes(
-            self,
-            mode_indices: List[int] = None,
-            n_modes: int = 4,
-            domain: str = None,
-            component: Literal['real', 'imag', 'abs'] = 'abs',
-            field_type: Literal['E', 'H'] = 'E',
-            filter_static: bool = True,
-            min_eigenvalue: float = None,
-            **kwargs
-    ) -> None:
-        """
-        Plot multiple eigenmodes.
-
-        Parameters
-        ----------
-        mode_indices : list of int, optional
-            Specific mode indices to plot. If None, plots first n_modes.
-        n_modes : int
-            Number of modes to plot if mode_indices is None
-        domain : str, optional
-            Domain to visualize
-        component : {'real', 'imag', 'abs'}
-            Field component to plot
-        field_type : {'E', 'H'}
-            Electric or magnetic field
-        filter_static : bool
-            Whether to filter static modes
-        min_eigenvalue : float, optional
-            Threshold for static mode filtering
-        **kwargs
-            Additional arguments passed to Draw()
-        """
-        if mode_indices is None:
-            mode_indices = list(range(n_modes))
-
-        for idx in mode_indices:
-            try:
-                self.plot_eigenmode(
-                    mode_index=idx,
-                    domain=domain,
-                    component=component,
-                    field_type=field_type,
-                    filter_static=filter_static,
-                    min_eigenvalue=min_eigenvalue,
-                    show_info=True,
-                    **kwargs
-                )
-            except Exception as e:
-                pr.warning(f"Mode {idx} was not drawn", context=self._subject(), exc=e)
-
     def print_eigenfrequencies(
             self,
             n_modes: int = 20,

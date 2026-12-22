@@ -122,13 +122,6 @@ def voltage(e_s: np.ndarray, s: np.ndarray, w: float, beta: float = 1.0) -> comp
     return complex(_trapezoid(e_s * np.exp(1j * w * s / (beta * c0)), s))
 
 
-def transverse_voltage(pieces, a, offset, s, w, beta=1.0, step=None,
-                       inside_axis=None) -> Tuple[float, float]:
-    """``(|V_t|, step)``: the magnitude of :func:`transverse_kick` [V]."""
-    kick = transverse_kick(pieces, a, offset, s, w, beta, step, inside_axis)
-    return kick['Vt'], kick['step']
-
-
 def transverse_kick(pieces, a, offset, s, w, beta=1.0, step=None,
                     inside_axis=None) -> Dict[str, Any]:
     """The transverse kick voltage at *offset*, per plane.

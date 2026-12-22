@@ -1971,22 +1971,6 @@ class ConcatenatedSystem(BaseEMSolver, ConcatEigenMixin, PlotMixin, BeamResultMi
                    context=self._subject(),
                    note="Their fields are drawn without a factor that matches them.")
 
-    def clear_interface_scale_cache(self) -> None:
-        """Clear the cached interface scaling factors."""
-        self._interface_scale_cache.clear()
-
-    def get_interface_scales(
-        self, 
-        freq_idx: int, 
-        excitation_port: str,
-        excitation_mode: int = 0
-    ) -> Dict[str, complex]:
-        """Get the interface scaling factors for a given excitation."""
-        scales = self._compute_interface_scaling_factors(
-            freq_idx, excitation_port, excitation_mode
-        )
-        return {self.domains[i]: scales[i] for i in range(self.n_structures)}
-
     # =========================================================================
     # Field Visualization
     # =========================================================================
@@ -3181,10 +3165,6 @@ class ReducedConcatenatedSystem(ConcatenatedSystem):
     @property
     def singular_values(self) -> np.ndarray:
         return self._singular_values
-
-    @property
-    def reduction_level(self) -> int:
-        return self._reduction_level
 
     def _typed(self) -> str:
         return f'{self._parent._typed()}.rom'

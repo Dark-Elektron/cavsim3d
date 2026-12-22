@@ -94,51 +94,6 @@ class ParameterConverter:
 
         return Z
     
-    @staticmethod
-    def cascade_s_matrices(S1: np.ndarray, S2: np.ndarray) -> np.ndarray:
-        """
-        Cascade two 2-port S-matrices (generalized for any number of modes).
-
-        Parameters
-        ----------
-        S1 : ndarray
-            First 2-port S-matrix (size 2n x 2n)
-        S2 : ndarray
-            Second 2-port S-matrix (size 2m x 2m, usually n=m)
-
-        Returns
-        -------
-        S : ndarray
-            Cascaded S-matrix (size 2n x 2n)
-        """
-        n1 = S1.shape[0] // 2
-        n2 = S2.shape[0] // 2
-
-        S11_1 = S1[:n1, :n1]
-        S12_1 = S1[:n1, n1:]
-        S21_1 = S1[n1:, :n1]
-        S22_1 = S1[n1:, n1:]
-
-        S11_2 = S2[:n2, :n2]
-        S12_2 = S2[:n2, n2:]
-        S21_2 = S2[n2:, :n2]
-        S22_2 = S2[n2:, n2:]
-
-        I1 = np.eye(n1, dtype=complex)
-        I2 = np.eye(n2, dtype=complex)
-
-        inv1 = np.linalg.inv(I2 - S11_2 @ S22_1)
-        inv2 = np.linalg.inv(I1 - S22_1 @ S11_2)
-
-        S11_c = S11_1 + S12_1 @ inv1 @ S11_2 @ S21_1
-        S12_c = S12_1 @ inv1 @ S12_2
-        S21_c = S21_2 @ inv2 @ S21_1
-        S22_c = S22_2 + S21_2 @ inv2 @ S22_1 @ S12_2
-
-        S_top = np.hstack([S11_c, S12_c])
-        S_bot = np.hstack([S21_c, S22_c])
-        return np.vstack([S_top, S_bot])
-
 class BaseEMSolver(PipelineObject, ABC):
     """
     Abstract base class for electromagnetic solvers.
@@ -452,48 +407,6 @@ class BaseEMSolver(PipelineObject, ABC):
             self._build_dicts()
         return self._S_dict
 
-    def get_z_matrix(self, freq_idx: int) -> np.ndarray:
-        """
-        Get Z-matrix at given frequency index.
-
-        Parameters
-        ----------
-        freq_idx : int
-            Frequency index
-
-        Returns
-        -------
-        Z : ndarray
-            Returns Z-matrix at given frequency index.
-            Shape: (n_total_modes, n_total_modes)
-        """
-        if self._Z_matrix is None:
-            raise self._no_results("No Z-parameters yet")
-        if freq_idx < 0 or freq_idx >= len(self.frequencies):
-            raise IndexError(f"freq_idx {freq_idx} out of range [0, {len(self.frequencies) - 1}]")
-        return self._Z_matrix[freq_idx]
-
-    def get_s_matrix(self, freq_idx: int) -> np.ndarray:
-        """
-        Get S-matrix at given frequency index.
-
-        Parameters
-        ----------
-        freq_idx : int
-            Frequency index
-
-        Returns
-        -------
-        S : ndarray
-            Returns S-matrix at given frequency index.
-            Shape: (n_total_modes, n_total_modes)
-        """
-        if self._S_matrix is None:
-            raise self._no_results("No S-parameters yet")
-        if freq_idx < 0 or freq_idx >= len(self.frequencies):
-            raise IndexError(f"freq_idx {freq_idx} out of range [0, {len(self.frequencies) - 1}]")
-        return self._S_matrix[freq_idx]
-
     def get_s_db(self, i: int, j: int) -> np.ndarray:
         """
         Get S-parameter S_{ij} magnitude in dB.
@@ -512,27 +425,6 @@ class BaseEMSolver(PipelineObject, ABC):
             raise self._no_results("No S-parameters yet")
         return 20 * np.log10(np.abs(self._S_matrix[:, i - 1, j - 1]) + 1e-15)
 
-    def get_s_phase(self, i: int, j: int, degrees: bool = True) -> np.ndarray:
-        """
-        Get S-parameter S_{ij} phase.
-
-        Parameters
-        ----------
-        i, j : int
-            Port indices (1-based)
-        degrees : bool
-            Return phase in degrees (default) or radians
-
-        Returns
-        -------
-        phase : ndarray
-            S-parameter phase vs frequency
-        """
-        if self._S_matrix is None:
-            raise self._no_results("No S-parameters yet")
-        phase = np.angle(self._S_matrix[:, i - 1, j - 1])
-        return np.degrees(phase) if degrees else phase
-
     def get_z_db(self, i: int, j: int) -> np.ndarray:
         """
         Get Z-parameter Z_{ij} magnitude in dB.
@@ -550,27 +442,6 @@ class BaseEMSolver(PipelineObject, ABC):
         if self._Z_matrix is None:
             raise self._no_results("No Z-parameters yet")
         return 20 * np.log10(np.abs(self._Z_matrix[:, i - 1, j - 1]) + 1e-15)
-
-    def get_z_phase(self, i: int, j: int, degrees: bool = True) -> np.ndarray:
-        """
-        Get Z-parameter Z_{ij} phase.
-
-        Parameters
-        ----------
-        i, j : int
-            Port indices (1-based)
-        degrees : bool
-            Return phase in degrees (default) or radians
-
-        Returns
-        -------
-        phase : ndarray
-            Z-parameter phase vs frequency
-        """
-        if self._Z_matrix is None:
-            raise self._no_results("No Z-parameters yet")
-        phase = np.angle(self._Z_matrix[:, i - 1, j - 1])
-        return np.degrees(phase) if degrees else phase
 
     def get_param(self, param_type: str, key: str) -> np.ndarray:
         """
@@ -781,103 +652,6 @@ class BaseEMSolver(PipelineObject, ABC):
         ax.legend()
         ax.grid(True, alpha=0.3)
         ax.set_title(title or f'{self.__class__.__name__} Z-Parameters')
-
-        plt.tight_layout()
-        return fig, ax
-
-    def compare_with(
-            self,
-            other: 'BaseEMSolver',
-            params: Optional[List[str]] = None,
-            plot_type: str = 'db',
-            labels: Optional[Tuple[str, str]] = None,
-            title: Optional[str] = None,
-            **kwargs
-    ):
-        """
-        Compare S-parameters with another solver.
-
-        Parameters
-        ----------
-        other : BaseEMSolver
-            Another solver to compare with
-        params : list of str, optional
-            Parameters to compare. If None, compares all common parameters.
-        plot_type : str
-            'db', 'mag', or 'phase'
-        labels : tuple of str, optional
-            Labels for the two solvers. Defaults to class names.
-        title : str, optional
-            Custom title
-        **kwargs
-            Additional arguments passed to plotting
-
-        Returns
-        -------
-        fig, ax : matplotlib figure and axes
-        """
-        import matplotlib.pyplot as plt
-
-        if labels is None:
-            labels = (self.__class__.__name__, other.__class__.__name__)
-
-        if params is None:
-            # Find common parameters
-            self_params = set(k for k in self.S_dict.keys() if k != 'frequencies')
-            other_params = set(k for k in other.S_dict.keys() if k != 'frequencies')
-            params = sorted(self_params & other_params)
-            if not params:
-                # Default to diagonal and off-diagonal
-                params = ['1(1)1(1)']
-                if self.n_ports > 1 and other.n_ports > 1:
-                    params.append('1(1)2(1)')
-
-        figsize = kwargs.pop('figsize', (10, 6))
-        fig, ax = plt.subplots(figsize=figsize)
-
-        freq_ghz_self = self.frequencies / 1e9
-        freq_ghz_other = other.frequencies / 1e9
-
-        colors = plt.cm.tab10.colors
-
-        for i, param in enumerate(params):
-            color = colors[i % len(colors)]
-
-            # Plot self
-            s_self = self.get_param('S', param)
-            if plot_type == 'db':
-                y_self = 20 * np.log10(np.abs(s_self) + 1e-15)
-                ylabel = '|S| (dB)'
-            elif plot_type == 'mag':
-                y_self = np.abs(s_self)
-                ylabel = '|S|'
-            else:
-                y_self = np.degrees(np.angle(s_self))
-                ylabel = 'Phase (degrees)'
-
-            ax.plot(freq_ghz_self, y_self, '-', color=color,
-                    label=f'{labels[0]} S{param}', **kwargs)
-
-            # Plot other
-            try:
-                s_other = other.get_param('S', param)
-                if plot_type == 'db':
-                    y_other = 20 * np.log10(np.abs(s_other) + 1e-15)
-                elif plot_type == 'mag':
-                    y_other = np.abs(s_other)
-                else:
-                    y_other = np.degrees(np.angle(s_other))
-
-                ax.plot(freq_ghz_other, y_other, '--', color=color,
-                        label=f'{labels[1]} S{param}', **kwargs)
-            except KeyError:
-                pass  # Parameter not available in other solver
-
-        ax.set_xlabel('Frequency (GHz)')
-        ax.set_ylabel(ylabel)
-        ax.legend()
-        ax.grid(True, alpha=0.3)
-        ax.set_title(title or 'S-Parameter Comparison')
 
         plt.tight_layout()
         return fig, ax
