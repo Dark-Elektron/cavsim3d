@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from cavsim3d.core.reuse import ImportedModel
 import cavsim3d.utils.printing as pr
 from cavsim3d.utils.views import table
+from cavsim3d.utils.io_utils import json_default
 from cavsim3d.utils.names import is_port_name
 
 
@@ -1303,6 +1304,11 @@ class Assembly(BaseGeometry):
                 to_entry.transform.translation = tuple(trans)
                 self._layout_computed = True
     
+    def define_ports(self, **sides) -> 'Assembly':
+        """Not for an assembly: its ports are those of its parts."""
+        raise TypeError("The ports of an assembly are those of its parts: call "
+                        "`define_ports()` on a part before it is added.")
+
     def _setup_boundaries(self) -> None:
         """
         Setup boundary conditions with unified sequential port naming.
@@ -1960,7 +1966,7 @@ class Assembly(BaseGeometry):
         }
 
         with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+            json.dump(meta, f, indent=2, default=json_default)
 
     @classmethod
     def _rebuild_from_history(

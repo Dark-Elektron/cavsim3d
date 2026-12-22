@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Tuple, Literal, Any
+import re
+from typing import Dict, List, Optional, Tuple, Literal, Any, Union
 import numpy as np
 import hashlib
 import json
@@ -12,7 +13,8 @@ from ngsolve.webgui import Draw
 
 import cavsim3d.utils.printing as pr
 import cavsim3d.utils.progress as live
-from cavsim3d.utils.names import is_port_name
+from cavsim3d.utils.io_utils import json_default
+from cavsim3d.utils.names import is_port_name, region_pattern
 
 
 MATERIAL_DEFAULTS = {"eps_r": 1.0, "mu_r": 1.0, "sigma": 0.0, "tan_delta": 0.0}
@@ -404,6 +406,9 @@ class BaseGeometry(ABC, pr.Viewable):
                                curve_order=entry.get('curve_order', 3),
                                curvaturesafety=entry.get('curvaturesafety', 2))
             return True
+        if op == 'define_ports':
+            self.define_ports(**(entry.get('sides') or {}))
+            return True
         if op == 'set_local_mesh_refinement':
             self.set_local_mesh_refinement(entry['pattern'], entry['maxh'])
             return True
@@ -530,13 +535,153 @@ class BaseGeometry(ABC, pr.Viewable):
         """Number of ports."""
         return len(self.ports)
 
-    # === Keep all other methods from the original base.py ===
-    # (define_ports, validate_boundaries, get_boundary_normal, etc.)
-    
-    def define_ports(self, **kwargs) -> 'BaseGeometry':
-        """Define port faces by axis position."""
-        # [Same implementation as before]
-        # ...
+    # === Ports ===
+
+    _SIDES = ('xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax')
+
+    def _outer_faces(self) -> Tuple[list, list]:
+        """The faces of the solid as ``(outer, between)``: those that bound one
+        solid, and those two solids share."""
+        solids = list(getattr(self.geo, 'solids', None) or []) or [self.geo]
+        count = {}
+        for solid in solids:
+            for face in solid.faces:
+                count[face] = count.get(face, 0) + 1
+        return [f for f, n in count.items() if n == 1], [f for f, n in count.items() if n > 1]
+
+    @staticmethod
+    def _apertures(faces: list) -> List[list]:
+        """Group faces that touch (share an edge), ordered by position."""
+        groups = []
+        for face in faces:
+            edges = set(face.edges)
+            touching = [g for g in groups if g[1] & edges]
+            for g in touching:
+                groups.remove(g)
+            groups.append(([face] + [f for g in touching for f in g[0]],
+                           edges.union(*(g[1] for g in touching))))
+        return sorted((g[0] for g in groups),
+                      key=lambda g: tuple(round(v, 7) for v in min(tuple(f.center) for f in g)))
+
+    def _side_apertures(self, side: str, outer: list) -> List[list]:
+        """The flat openings in the end plane of a side such as ``'zmin'``."""
+        axis, last = 'xyz'.index(side[0]), side.endswith('max')
+        spans = {f: (f.bounding_box[0][axis], f.bounding_box[1][axis]) for f in outer}
+        lo, hi = min(s[0] for s in spans.values()), max(s[1] for s in spans.values())
+        tol = max(1e-4 * (hi - lo), 5e-7)          # OCC pads its boxes by 1e-7 m
+        end = hi if last else lo
+        return self._apertures([f for f, (a, b) in spans.items()
+                                if abs(a - end) < tol and abs(b - end) < tol])
+
+    @pr.chainable
+    def define_ports(self, **sides: Union[bool, str]) -> 'BaseGeometry':
+        """Make the flat end faces of the model its ports, and the rest its walls.
+
+        Call :meth:`generate_mesh` afterwards: the mesh is dropped when the ports
+        or walls change, and the next solve uses the new one.
+
+        Parameters
+        ----------
+        xmin, xmax, ymin, ymax, zmin, zmax : bool or str
+            The ends of the model that are ports.  ``True`` numbers the port
+            (``port1``, ``port2``, ... in the order of this list); a string is its
+            name, which starts with ``'port'``.  Several separate openings in one
+            end plane are numbered one by one.
+
+        The sides given are all the external ports: any other becomes a wall.  Ports
+        between two solids (cuts) stay.  Without a side, the ports stay as they are
+        and only the walls are set.
+
+        Outer faces without a name become conducting walls (``'default'``).  Where the
+        geometry says which faces conduct (``geo.bc``), other named faces stay as they
+        are, such as the open sides of a :class:`MicrostripLine`; where it does not,
+        every outer face that is no port conducts.
+
+        A port is one opening filled with one material.  One filled with several needs
+        a name per material (``port1_substrate``, ``port1_air``), given in the
+        geometry's own ``build()``; those names are kept.
+
+        >>> geo.define_ports(zmin=True, zmax=True)
+        >>> geo.define_ports(xmin='port_in', xmax='port_out')
+        >>> geo.generate_mesh(maxh=0.01)
+        """
+        unknown = sorted(set(sides) - set(self._SIDES))
+        if unknown:
+            raise TypeError(f"define_ports: unknown side {pr.listed(unknown)}; "
+                            f"use {pr.listed(self._SIDES, 'or')}.")
+        sides = {s: sides[s] if isinstance(sides[s], str) else True
+                 for s in self._SIDES if s in sides and (isinstance(sides[s], str) or sides[s])}
+        given = [n for n in sides.values() if isinstance(n, str)]
+        for name in given:
+            if not is_port_name(name):
+                raise ValueError(f"define_ports: the name of a port starts with 'port', "
+                                 f"got {name!r}.")
+        if self.geo is None:
+            self.build()
+
+        outer, between = self._outer_faces()
+        taken = {f.name for f in between if is_port_name(f.name)}
+        repeated = sorted({n for n in given if given.count(n) > 1 or n in taken})
+        if repeated:
+            raise ValueError(f"define_ports: the name {pr.listed(repeated)} is used twice.")
+
+        # Decide every name before changing any, so that an error changes nothing
+        ports, taken, number = {}, taken | set(given), 1
+        for side, wanted in sides.items():
+            openings = self._side_apertures(side, outer)
+            if not openings:
+                raise ValueError(
+                    f"define_ports: there is no flat face at {side}. For a CAD import, "
+                    "`geo.list_planar_faces()` lists the flat faces and `geo.assign_ports()` "
+                    "names them.")
+            if isinstance(wanted, str) and len(openings) > 1:
+                raise ValueError(f"define_ports: {side} has {len(openings)} separate openings, "
+                                 f"which cannot share the name {wanted!r}: use {side}=True.")
+            for faces in openings:
+                if any(f in ports for f in faces):
+                    raise ValueError(f"define_ports: {side} is the same face as another side.")
+                name = wanted
+                if name is True:
+                    while f'port{number}' in taken:
+                        number += 1
+                    name = f'port{number}'
+                    taken.add(name)
+                # one name per material (port1_air, port1_substrate) stays so
+                parts = {f: f.name.partition('_')[2] if is_port_name(f.name) else ''
+                         for f in faces}
+                split = all(parts.values()) and len(set(parts.values())) > 1
+                ports.update({f: f'{name}_{parts[f]}' if split else name for f in faces})
+        if not sides:
+            ports = {f: f.name for f in outer if is_port_name(f.name)}
+
+        names = {f: ports.get(f) or ('default' if not f.name or is_port_name(f.name) else f.name)
+                 for f in outer}
+        walls = list(dict.fromkeys(n for f, n in names.items() if f not in ports))
+        bc = self.bc or region_pattern(sorted(walls))
+        if 'default' in walls and not re.fullmatch(bc, 'default'):
+            bc = f'{bc}|default'
+        if (bc == (self.bc or '')
+                and all((f.name or 'default') == n and f.name != '' for f, n in names.items())):
+            pr.info("the ports and walls are defined like this already")
+            return self
+
+        gone = sorted({f.name for f in outer if is_port_name(f.name)} - set(names.values()))
+        for face, name in names.items():
+            if face in ports:
+                face.col = (1, 0, 0)
+            elif is_port_name(face.name):
+                face.col = (0.7, 0.7, 0.8)
+            face.name = name
+        self.bc = bc
+        self._bc_explicitly_set = True
+        self.mesh = None                 # it carries the old names
+        self._ports = None
+        self._boundaries = None
+        still_open = [n for n in walls if not re.fullmatch(bc, n)]
+        live.line('Ports', '', ', '.join(dict.fromkeys(ports.values())) or 'none',
+                  f"no longer ports: {', '.join(gone)}" if gone else '',
+                  f"not conducting: {', '.join(still_open)}" if still_open else '')
+        self._record('define_ports', sides=sides)
         return self
 
     def get_boundary_normal(self, boundary_label: str) -> Optional[np.ndarray]:
@@ -616,7 +761,7 @@ class BaseGeometry(ABC, pr.Viewable):
             'history': self._history,
         }
         with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+            json.dump(meta, f, indent=2, default=json_default)
 
     def print_info(self) -> None:
         """Print detailed geometry information. Automatically builds if needed."""
@@ -724,7 +869,7 @@ class BaseGeometry(ABC, pr.Viewable):
         }
 
         with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+            json.dump(meta, f, indent=2, default=json_default)
 
     @classmethod
     def load_geometry(cls, project_path: Path, check_source: bool = True) -> 'BaseGeometry':
@@ -922,7 +1067,7 @@ class BaseGeometry(ABC, pr.Viewable):
             meta['link_broken'] = True
             meta['source_link'] = None
             with open(history_file, 'w') as f:
-                json.dump(meta, f, indent=2, default=str)
+                json.dump(meta, f, indent=2, default=json_default)
 
 
     def _update_link_in_history(self, geo_dir: Path) -> None:
@@ -934,7 +1079,7 @@ class BaseGeometry(ABC, pr.Viewable):
             meta['source_link'] = str(self._source_link) if self._source_link else None
             meta['source_hash'] = self._source_hash
             with open(history_file, 'w') as f:
-                json.dump(meta, f, indent=2, default=str)
+                json.dump(meta, f, indent=2, default=json_default)
 
     @staticmethod
     def _delete_project_results(project_path: Path) -> None:

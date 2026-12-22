@@ -45,6 +45,20 @@ port settings, materials or geometry counts as a different request. Before recom
   → rerun=False keeps the stored results.
 ```
 
+If the geometry changed, the solve uses its new mesh, so mesh it first:
+
+```python
+proj.geometry = RectangularWaveguide(a=0.09, L=0.1, maxh=0.03)   # meshed when it is made
+proj.fds.solve(fmin=1.0, fmax=3.0, nsamples=30)                  # solves the new guide
+
+proj.geometry.define_ports(xmin=True, xmax=True)                 # drops the mesh
+proj.generate_mesh(maxh=0.03)
+proj.fds.solve(fmin=4.0, fmax=5.0, nsamples=30)
+```
+
+A script that runs again and builds the same geometry with the same mesh gets the stored
+results.
+
 The same rule applies to `rom.solve()` and `concat.solve()`. Recomputing a full-order sweep
 also discards the reduced and concatenated models built from it.
 

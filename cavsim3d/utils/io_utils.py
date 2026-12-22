@@ -1,8 +1,10 @@
 
 import sys
-import os
 import hashlib
+import json
 from typing import Optional
+
+import numpy as np
 from IPython import get_ipython
 
 import cavsim3d.utils.printing as pr
@@ -119,6 +121,18 @@ def compute_file_hash(filepath):
     return sha256.hexdigest()
 
 
+def json_default(value):
+    """``json.dumps(default=json_default)``: numpy arrays and numbers as lists and plain
+    numbers, anything else JSON does not know as its text."""
+    return value.tolist() if isinstance(value, (np.ndarray, np.generic)) else str(value)
+
+
+def as_saved(value):
+    """``value`` as it reads back from a JSON file: tuples and numpy arrays as lists,
+    numpy numbers as plain ones."""
+    return json.loads(json.dumps(value, default=json_default))
+
+
 def strip_keys(obj, keys_to_strip):
     """Recursively remove specified keys from dicts/lists."""
     if isinstance(obj, dict):
@@ -154,45 +168,5 @@ def deep_diff(obj1, obj2, path=""):
     else:
         if obj1 != obj2:
             diffs.append(f"{path}: {obj1!r} -> {obj2!r}")
-
-    return diffs
-
-
-def check_source_files(component_sources, geometry_dir="geometry"):
-    """
-    Check if source files have changed by comparing current file hash
-    against the saved hash. Returns a list of difference descriptions.
-    """
-    diffs = []
-    for comp_name, sources in (component_sources or {}).items():
-        saved_hash = sources.get('source_hash')
-        source_link = sources.get('source_link')
-        source_filename = sources.get('source_filename')
-
-        if not saved_hash:
-            continue
-
-        # Check internal copy first, then original source_link
-        internal_path = (os.path.join(geometry_dir, source_filename)
-                         if source_filename else None)
-
-        current_file = None
-        if internal_path and os.path.exists(internal_path):
-            current_file = internal_path
-        elif source_link and os.path.exists(source_link):
-            current_file = source_link
-
-        if current_file is None:
-            diffs.append(
-                f"'{comp_name}': source file not found "
-                f"(checked '{internal_path}' and '{source_link}')"
-            )
-            continue
-
-        current_hash = compute_file_hash(current_file)
-        if current_hash != saved_hash:
-            diffs.append(
-                f"'{comp_name}': source file content has changed ('{current_file}')"
-            )
 
     return diffs

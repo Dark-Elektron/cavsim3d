@@ -54,6 +54,8 @@ class AssemblyMixin:
         dict
             Dictionary summarizing assembled matrices
         """
+        if self._geometry_diffs():
+            self._take_geometry_mesh()
         with live.progress('Frequency domain', self._subject()) as run:
             # For single (non-compound) structures, only global matrices are needed
             if not self.is_compound:
@@ -356,7 +358,7 @@ class AssemblyMixin:
         # Materials changed since the matrices were assembled -> re-assemble
         sig = self._material_signature()
         prev = getattr(self, '_assembled_signature', None)
-        if prev is not None and sig is not None and sig != prev:
+        if sig is not None and sig != prev:      # prev is None: read from disk
             self._global_matrices_assembled = False
             self._per_domain_matrices_assembled = False
 

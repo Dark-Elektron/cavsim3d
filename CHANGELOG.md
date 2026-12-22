@@ -258,6 +258,21 @@ No version has been released yet. The entries compare with the code published on
 
 ### Fixed
 
+- `solve()` returned results of the old geometry or mesh after a change to an existing
+  project: another geometry assigned to `proj.geometry`, `geo.generate_mesh()` called
+  again, another CAD file, or a part replaced by one with other wall names. It now
+  recognises the change, takes the new mesh and walls, and solves again. If the changed
+  geometry has no mesh yet, it says so.
+- A script that runs again unchanged reuses its results also when it calls
+  `proj.generate_mesh()`, and when a `Box`, an assembly position or `nportmodes` is given
+  as a tuple or a numpy array. These were solved again each time.
+- `geo.define_ports(zmin=True, zmax=True)`, which several warnings recommend, did nothing.
+  It now makes the flat end faces ports and the other outer faces walls.
+- After reopening a project and changing its materials, `reduce()` used the matrices of the
+  old materials.
+- A geometry without wall names stopped with an unrelated `AttributeError` instead of the
+  warning that no boundary conducts.
+
 - `concat.reduce(tol).solve()` computes its own sweep. When the joined model had stored a
   sweep at the same frequencies, that one was returned instead.
 - A STEP file that could not be written, or eigenmodes that could not be saved after

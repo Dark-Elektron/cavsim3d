@@ -66,6 +66,7 @@ from .base import (BaseGeometry, MATERIAL_DEFAULTS, _display_webgui_fallback,
 import cavsim3d.utils.printing as pr
 import cavsim3d.utils.progress as live
 from cavsim3d.utils.views import table
+from cavsim3d.utils.io_utils import json_default
 from cavsim3d.utils.names import is_port_name
 
 
@@ -2343,6 +2344,15 @@ class OCCImporter(BaseGeometry):
         self._record('assign_ports', port_face_map=port_face_map)
         return self
 
+    @pr.chainable
+    def define_ports(self, **sides) -> 'OCCImporter':
+        super().define_ports(**sides)
+        if any(sides.values()):
+            self._matched_ports = []         # those of the file or of assign_ports()
+        return self
+
+    define_ports.__doc__ = BaseGeometry.define_ports.__doc__
+
     # ==================== VISUAL INSPECTION ====================
 
     def show_planar_faces(
@@ -2975,7 +2985,7 @@ class OCCImporter(BaseGeometry):
 
         import json
         with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+            json.dump(meta, f, indent=2, default=json_default)
 
     @classmethod
     def _rebuild_from_history(cls, history, project_path, source_file=None):
@@ -3057,7 +3067,7 @@ class OCCImporter(BaseGeometry):
                 geo.assign_ports({str(k): int(v) for k, v in
                                   (entry.get('port_face_map') or {}).items()})
 
-            elif op == 'set_local_mesh_refinement' and geo is not None:
+            elif op in ('set_local_mesh_refinement', 'define_ports') and geo is not None:
                 geo._replay_common_op(entry)
                 built = built or geo.geo is not None
 

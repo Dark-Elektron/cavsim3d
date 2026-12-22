@@ -306,11 +306,6 @@ class EMProject(pr.Viewable):
             except Exception as e:
                 pr.warning("Could not load the saved mesh", context=self.name, exc=e,
                            hint="`proj.generate_mesh()` makes a new one.")
-            # A reloaded chain has no mesh of its own until meshed again; give
-            # it the project's, so proj.geo.show('mesh') works after reopening.
-            if (self.mesh is not None and self.geometry is not None
-                    and getattr(self.geometry, 'mesh', None) is None):
-                self.geometry.mesh = self.mesh
 
         # 3. Load Solver (FDS) LAST - needs mesh for port mode reconstruction
         if metadata.get("has_fds"):
@@ -340,6 +335,16 @@ class EMProject(pr.Viewable):
                 # (a pickled FES would carry its own, separate mesh copy).
                 if self.mesh and self._fds.mesh is None:
                     self._fds.mesh = self.mesh
+
+        # A reloaded chain has no mesh of its own until meshed again; give it the
+        # project's, so proj.geo.show('mesh') works after reopening (unless the
+        # geometry was changed after that mesh was solved).
+        if (self.mesh is not None and self.geometry is not None
+                and getattr(self.geometry, 'mesh', None) is None
+                and not (self._fds and self._fds._geometry_diffs())):
+            self.geometry.mesh = self.mesh
+        if self._fds:
+            self._fds._geometry_diffs()        # notes an unchanged geometry as known
 
         # Referenced parts: say so if a source moved or was re-solved since.
         try:
@@ -799,7 +804,10 @@ class EMProject(pr.Viewable):
         """
         Generate mesh from current geometry.
 
-        Automatically invalidates existing simulation results if the mesh changes.
+        Existing results are deleted, after a question (``force=True`` skips it).  If
+        the geometry was assigned again or changed since they were solved, nothing is
+        asked: they stay when it is the same geometry and mesh, and otherwise until the
+        next solve replaces them.
         With a beam defined (:meth:`add_beam`), the mesh is curved to order 4
         unless ``curve_order`` is given: the beam impedance is sensitive to
         how closely the mesh follows curved walls.
@@ -809,6 +817,20 @@ class EMProject(pr.Viewable):
         if self.beam_setup is not None and 'curve_order' not in kwargs:
             from cavsim3d.solvers.beam import BEAM_CURVE_ORDER
             kwargs['curve_order'] = BEAM_CURVE_ORDER
+
+        if (not force and self._fds is not None and self._fds._geometry_replaced()
+                and self._fds._netlist_assembly() is None and self.has_results()):
+            # The results are those of an earlier geometry, or of the same one made
+            # again by a script that runs once more: mesh it, then compare.
+            mesh = self._mesh_geometry(**kwargs)
+            if self._fds._geometry_diffs():
+                self._mesh = mesh              # the next solve() replaces the results
+            else:
+                pr.info("the mesh is the stored one: the results are kept")
+                self.geometry.mesh = self._mesh = self._fds.mesh
+                self._fds._geometry_diffs()
+            self.save()
+            return self.mesh
 
         if self.has_results():
             # force only skips the question: results of the old mesh must go
@@ -821,17 +843,21 @@ class EMProject(pr.Viewable):
 
             self.invalidate_results()
 
-        self.geometry._mesh_subject = self.name
-        with live.progress('Mesh', self.name) as run:
-            self.mesh = self.geometry.generate_mesh(**kwargs)  # the setter saves
-            run.summary(*(getattr(self.geometry, '_mesh_summary', ()) if self.mesh is not None
-                          else ("each part has its own",)))
+        self.mesh = self._mesh_geometry(**kwargs)          # the setter saves
         if self.mesh is None:
             # A coupled chain has no project-level mesh (each part is meshed
             # when solved); still save, so changes made to the chain persist.
             self.save()
         return self.mesh
-    
+
+    def _mesh_geometry(self, **kwargs) -> Optional[Mesh]:
+        self.geometry._mesh_subject = self.name
+        with live.progress('Mesh', self.name) as run:
+            mesh = self.geometry.generate_mesh(**kwargs)
+            run.summary(*(getattr(self.geometry, '_mesh_summary', ()) if mesh is not None
+                          else ("each part has its own",)))
+        return mesh
+
     def draw_material_cf(self, which: str = 'eps'):
         """Draw the relative permittivity ('eps') or permeability ('mu') map."""
         self.fds.draw_material_cf(which)
@@ -915,6 +941,10 @@ class EMProject(pr.Viewable):
         # _add_part sets the name itself.
         if not getattr(self, '_loading', False) and not getattr(self, '_setting_part', False):
             self._part_name = None
+            if self._fds is None and value is not self._geometry and self._mesh is not None:
+                # nothing solved yet: the mesh of the earlier geometry goes with it
+                self._mesh = None
+                (self.mesh_path / "mesh.pkl").unlink(missing_ok=True)
         self._geometry = value
         # Sync solver with new geometry object
         if self._fds:

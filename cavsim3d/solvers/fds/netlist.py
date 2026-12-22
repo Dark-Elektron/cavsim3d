@@ -655,7 +655,7 @@ class NetlistMixin:
         import json as _json
         from cavsim3d.solvers import netlist_persistence as npz
         with open(project_root / "fds" / "config.json", "w") as fh:
-            _json.dump(npz._jsonable(cfg), fh, indent=2)
+            _json.dump(npz.as_saved(cfg), fh, indent=2)
         if self._project_ref is not None:
             try:
                 self._project_ref.save()

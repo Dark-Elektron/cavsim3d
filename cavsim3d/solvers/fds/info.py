@@ -144,6 +144,10 @@ class InfoMixin:
                                      section=base, role='section port'))
             return rows
 
+        if self._geometry_diffs() and self.geometry.mesh not in (None, self.mesh):
+            # the ports the next solve will use; the results in memory stay
+            return type(self)(self.geometry, order=self.order).port_map()
+
         if self.mesh is None:
             raise RuntimeError(
                 "No mesh yet: assign geometry (and generate_mesh) first.")

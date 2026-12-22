@@ -117,7 +117,10 @@ class FrequencyDomainSolver(
         # Nedelec element kind of every H(curl) space ('first' | 'second'; see
         # solvers.nedelec).  Set before the mesh: the mesh builds the spaces.
         self.nedelec = check_kind(nedelec)
-        self.bc = bc if bc is not None else getattr(geometry, 'bc', None)
+        # _geometry_bc: the walls the geometry named, which bc follows when the
+        # geometry changes; None if bc was given here, and then it stays.
+        self._geometry_bc = (getattr(geometry, 'bc', None) or '') if bc is None else None
+        self.bc = self._geometry_bc if bc is None else bc
         self.use_wave_impedance = use_wave_impedance
         
         # Per-domain storage (MUST be initialized before setting mesh)
@@ -141,8 +144,21 @@ class FrequencyDomainSolver(
         # Snapshots storage
         self.snapshots: Dict[str, np.ndarray] = {}
 
-        self._project_path: Optional[str] = None
-        
+        # Project link (for automatic persistence)
+        self._project_path: Optional[Path] = None
+        self._project_name: Optional[str] = None
+        self._project_base_dir: Optional[Union[str, Path]] = None
+        self._project_ref = None
+        self._loaded_config = None
+
+        # The geometry the mesh and the results belong to (fds/stored.py): its
+        # history, the hashes of its CAD files, and the geometry and its mesh
+        # when they were last compared with it.
+        self._mesh_record: Optional[List[dict]] = None
+        self._mesh_files: Optional[List[str]] = None
+        self._seen: tuple = (None, None)
+        self._stale_on_disk = False      # the saved results are of another geometry
+
         # Port modes (shared across domains).  mode_source: 'analytic' (closed
         # form for rectangular / circular / coaxial cross-sections) or
         # 'numeric' (2D eigenproblem on the port face) -- external and
@@ -184,13 +200,6 @@ class FrequencyDomainSolver(
         self._fom_cache = None
         self._foms_cache = None
         self._netlist_foms = None   # set by solve() for netlist assemblies
-
-        # Project link (for automatic persistence)
-        self._project_path: Optional[Path] = None
-        self._project_name: Optional[str] = None
-        self._project_base_dir: Optional[Union[str, Path]] = None
-        self._project_ref = None
-        self._loaded_config = None
 
         # Solver history (CST-style operation log)
         self._solver_history: List[dict] = []
@@ -241,6 +250,11 @@ class FrequencyDomainSolver(
                 # A different mesh invalidates everything built on the old one:
                 # port-mode GridFunctions and K/M/B are indexed by its DOFs.
                 self._reset_discretisation()
+            if self.geometry is not None:
+                walls = getattr(self.geometry, 'bc', None) or ''
+                if self._geometry_bc is not None and self.bc == self._geometry_bc:
+                    self.bc = self._geometry_bc = walls
+                self._note_geometry()
             # Update detection
             self.domains = self._detect_domains()
             self._ports = self._detect_ports()
@@ -286,6 +300,7 @@ class FrequencyDomainSolver(
             self.is_compound = False
             self._external_ports = []
             self._internal_ports = []
+            self._mesh_record = self._mesh_files = None
             self._reset_discretisation()
 
     def _reset_discretisation(self) -> None:
@@ -306,6 +321,8 @@ class FrequencyDomainSolver(
         self.port_basis = None
         self._n_modes_per_port = None
         self._nportmodes_spec = None
+        self._eigenvalues_cache = {}
+        self._eigenvectors_cache = {}
 
     def _new_port_solver(self) -> PortEigenmodeSolver:
         """Port solver for the current mesh/order/bc, with the port media set.
@@ -394,13 +411,14 @@ class FrequencyDomainSolver(
                 f"{plural(len(unnamed), 'boundary face has', 'boundary faces have')} no name",
                 context=self._subject(), items=[found],
                 note="A face without a name is not treated as a conducting wall.",
-                hint="Call `geo.define_ports()`, or build the geometry again.")
+                hint="Call `geo.define_ports()`, then `geo.generate_mesh()`.")
 
         if self.bc in (None, ''):
             pr.warning(
                 "No boundary is a conducting wall", context=self._subject(),
                 items=[found, ('bc', self.bc)],
-                hint="Call `geo.define_ports()`, which also sets `bc='default'`.")
+                hint="Call `geo.define_ports()`, which makes walls of the outer faces, then "
+                     "`geo.generate_mesh()`.")
 
     def _typed(self) -> str:
         """How this solver is typed: ``proj.fds``, or ``fds`` without a project."""
@@ -518,6 +536,28 @@ class FrequencyDomainSolver(
         else:
             # materials may have been (re)assigned since the solver was built
             self._attach_port_media(self.port_solver)
+
+    def _take_geometry_mesh(self) -> None:
+        """Take the mesh and the walls of a geometry that changed since the last
+        mesh; the results of the earlier one are dropped."""
+        geo = self.geometry
+        stale = geo.mesh is None or geo.mesh is self._mesh
+        if stale and getattr(geo, 'mesh_on_demand', False):
+            geo.generate_mesh(**self._beam_mesh_kwargs())
+        elif stale:
+            raise self._need("The geometry changed and has no new mesh yet",
+                             f"{'proj' if self._project_path else 'geometry'}"
+                             ".generate_mesh(maxh=...)")
+        if self._fom_cache:
+            self._fom_cache.clear_rom()
+        if self._foms_cache:
+            self._foms_cache.clear_roms()
+        self._clear_results()
+        self._stale_on_disk = True
+        self.mesh = geo.mesh
+        if self._project_ref is not None:
+            self._project_ref._mesh = geo.mesh       # saved with the new results
+        self._validate_boundary_conditions()
 
     def _apply_order_change(self, order: Optional[int],
                             nedelec: Optional[str] = None) -> None:
@@ -667,6 +707,7 @@ class FrequencyDomainSolver(
         with pr.logged(log_path, verbose):
             # --- Config comparison + rerun policy ---
             diffs = []
+            geometry_changed = bool(self._geometry_diffs())
             if rerun is not True:
                 if self._loaded_config:
                     diffs = self._compare_loaded_config(fmin, fmax, nsamples,
@@ -705,6 +746,8 @@ class FrequencyDomainSolver(
 
             with live.progress('Frequency domain', self._subject()) as run:
                 # --- Mesh synchronization and validation ---
+                if geometry_changed:
+                    self._take_geometry_mesh()
                 self._sync_and_validate_mesh()
 
                 if recompute:
@@ -780,6 +823,8 @@ class FrequencyDomainSolver(
 
                 # Record in solver history
                 self._solved_signature = self._material_signature()
+                self._note_geometry(keep_mesh=True)
+                self._loaded_config = None       # the results are now this solve's
                 self._solver_history.append({
                     'op': 'solve',
                     'fmin': fmin,

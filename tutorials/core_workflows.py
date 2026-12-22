@@ -7,8 +7,8 @@ THIS FILE IS THE ALWAYS-CURRENT REFERENCE FOR HOW THE CORE PIECES CONNECT.
 It MUST be updated whenever core functionality changes or a new core feature
 is added (solver stages, ROM, concatenation, assembly/netlist, import/reuse).
 Helper functions (plotting utilities etc.) do not require updates here.
-Last updated: 2026-12-22 (what the code prints, set_verbose / set_output, and
-objects that show what they hold -- 1a).  What changed: CHANGELOG.md.
+Last updated: 2026-12-22 (define_ports(), and a solve that follows a changed
+geometry -- 1c').  What changed: CHANGELOG.md.
 =============================================================================
 
 Operation philosophy
@@ -206,6 +206,22 @@ res_l = rom_l.solve(fmin=1.4, fmax=1.8, nsamples=50)
 _S = res_l['S']
 print(f"   |S21| ~ {abs(_S[25, 1, 0]):.3f}, power |S11|^2+|S21|^2 = "
       f"{abs(_S[25, 0, 0])**2 + abs(_S[25, 1, 0])**2:.3f} (< 1: the filling absorbs)")
+
+
+# --------------------------------------------------------------------------- #
+# 1c'. PORTS AND A CHANGED GEOMETRY:  geo.define_ports() -> mesh -> solve      #
+# --------------------------------------------------------------------------- #
+banner("1c'. Other ports:  geo.define_ports(xmin=True, xmax=True)")
+
+# define_ports() makes the flat ends of a geometry (a primitive, a CAD import or
+# a class of your own) its ports; every other port becomes a wall.  It drops the
+# mesh, so mesh again.  solve() compares the geometry and its mesh with those the
+# stored results belong to, and solves again when they differ.
+geo_l.set_materials({'*': {'eps_r': 1.0}})
+geo_l.define_ports(xmin=True, xmax=True)         # or names: xmin='port_in'
+proj_l.generate_mesh(maxh=0.03)
+res_x = proj_l.fds.solve(config=dict(FOM_CFG, fmin=2.5, fmax=2.9))
+print(f"   ports {proj_l.fds.external_ports}, |S21| = {abs(res_x['S'][-1, 1, 0]):.3f}")
 
 
 # --------------------------------------------------------------------------- #

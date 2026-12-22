@@ -8,13 +8,60 @@ if TYPE_CHECKING:
     from cavsim3d.geometry.base import BaseGeometry
 from datetime import datetime
 from pathlib import Path
+import shutil
 import numpy as np
-from cavsim3d.utils.io_utils import deep_diff, strip_keys, check_source_files
+from cavsim3d.utils.io_utils import as_saved, compute_file_hash, deep_diff, strip_keys
 from cavsim3d.solvers.nedelec import hcurl_flags
 import cavsim3d.utils.printing as pr
 from cavsim3d.utils import progress as live
 from cavsim3d.utils.printing import Item
 from cavsim3d.utils.views import sweep_text
+
+
+def _cad_files(geometry) -> Optional[List[str]]:
+    """Hashes of the CAD files a geometry is made of; None if one is gone."""
+    parts = getattr(geometry, '_components', None)
+    if parts:
+        found = [_cad_files(entry.geometry) for entry in parts.values()]
+        return None if None in found else [h for hashes in found for h in hashes]
+    path = getattr(geometry, 'filepath', None)
+    if not path:
+        return []
+    return [compute_file_hash(path)] if Path(path).is_file() else None
+
+
+def _is_pec(entry: dict) -> bool:
+    return 'PEC' in (entry.get('material_config') or {}).values()
+
+
+def _split_record(record: List[dict]):
+    """A geometry's history as ``(shape, mesh, materials)``: the operations that
+    make the shape, the arguments of the last mesh and the last materials (None if
+    there are none).  Materials cut out as PEC belong to the shape."""
+    shape, mesh, materials = [], None, None
+    for entry in strip_keys(record, {'timestamp', 'filepath', 'curve_order_reached'}):
+        op = entry.get('op')
+        if op == 'generate_mesh':
+            mesh = entry
+        elif op == 'set_materials' and not _is_pec(entry):
+            materials = entry
+        elif op != 'build':
+            shape.append(entry)
+    return shape, mesh, materials
+
+
+def _same_mesh(a, b) -> bool:
+    """True if two meshes have the same points, elements and region names."""
+    if a is b:
+        return True
+    try:
+        return (a.ne == b.ne and a.nv == b.nv
+                and a.GetMaterials() == b.GetMaterials()
+                and a.GetBoundaries() == b.GetBoundaries()
+                and a.GetCurveOrder() == b.GetCurveOrder()
+                and np.array_equal(a.ngmesh.Coordinates(), b.ngmesh.Coordinates()))
+    except AttributeError:
+        return False
 
 
 class StoredResultsMixin:
@@ -55,32 +102,14 @@ class StoredResultsMixin:
         spec = loaded.get('nportmodes_spec')
         if spec is None:
             spec = loaded.get('n_modes_per_port')
-        if nportmodes is not None and nportmodes != spec:
+        if nportmodes is not None and as_saved(nportmodes) != as_saved(spec):
             diffs.append(f"nportmodes: {spec} -> {nportmodes}")
 
-        # Geometry history (timestamps/filepaths stripped — files are hashed
-        # separately below)
-        current_history = getattr(self.geometry, '_history', [])
-        loaded_history = loaded.get('geometry_history', [])
-        keys_to_ignore = {'timestamp', 'filepath', 'curve_order_reached'}
-        current_clean = strip_keys(current_history, keys_to_ignore)
-        loaded_clean = strip_keys(loaded_history, keys_to_ignore)
-        if current_clean != loaded_clean:
-            diffs.append("geometry/history has changed:")
-            for d in deep_diff(loaded_clean, current_clean, path="geometry_history"):
-                diffs.append(f"  {d}")
-
-        # Geometry source files (content hash).  Resolve against the project,
-        # not the current working directory.
-        component_sources = loaded.get('component_sources', {})
-        geometry_dir = (str(Path(self._project_path) / "geometry")
-                        if self._project_path else "geometry")
-        source_diffs = check_source_files(component_sources, geometry_dir=geometry_dir)
-        if source_diffs:
-            diffs.append("geometry source file(s) have changed:")
-            for d in source_diffs:
-                diffs.append(f"  {d}")
-
+        diffs += self._geometry_diffs()
+        before = _split_record(loaded.get('geometry_history') or [])[2]
+        now = _split_record(self._geometry_record())[2]
+        if self.geometry is not None and before != now:
+            diffs.append("materials changed")
         return diffs
 
     def _compare_current_sweep(self, fmin, fmax, nsamples,
@@ -106,12 +135,75 @@ class StoredResultsMixin:
             diffs.append(f"nedelec: {self.nedelec} -> {nedelec}")
         spec = (self._nportmodes_spec if self._nportmodes_spec is not None
                 else self._n_modes_per_port)
-        if nportmodes is not None and nportmodes != spec:
+        if nportmodes is not None and as_saved(nportmodes) != as_saved(spec):
             diffs.append(f"nportmodes: {spec} -> {nportmodes}")
+        diffs += self._geometry_diffs()
         solved = getattr(self, '_solved_signature', None)
         if solved is not None and solved != self._material_signature():
             diffs.append("materials changed")
         return diffs
+
+    # ------------------------------------------------------------------
+    # Which geometry the mesh and the results belong to
+    # ------------------------------------------------------------------
+
+    def _geometry_record(self) -> List[dict]:
+        """The history of the current geometry, as it is saved."""
+        history = getattr(self.geometry, '_history', None)
+        return as_saved(history) if isinstance(history, list) else []
+
+    def _note_geometry(self, keep_mesh: bool = False) -> None:
+        """Remember the current geometry as the one the solver's mesh belongs to.
+
+        ``keep_mesh``: the mesh is still the earlier one, so its arguments stay
+        in the record if this geometry was not meshed itself.
+        """
+        record = self._geometry_record()
+        if keep_mesh and _split_record(record)[1] is None:
+            record += [e for e in self._mesh_record or [] if e.get('op') == 'generate_mesh'][-1:]
+        self._mesh_record = record
+        self._mesh_files = _cad_files(self.geometry)
+        self._seen = (self.geometry, getattr(self.geometry, 'mesh', None))
+
+    def _geometry_replaced(self) -> bool:
+        """True if the geometry or its mesh is another object than when last compared."""
+        geo = self.geometry
+        return geo is not None and self._mesh_record is not None and (
+            geo is not self._seen[0] or getattr(geo, 'mesh', None) is not self._seen[1])
+
+    def _geometry_diffs(self) -> List[str]:
+        """What differs between the geometry and the one the mesh and results belong to.
+
+        Compares how the two were made, their CAD files and, where that does not
+        settle it (a class of the user's own, a shape changed by hand), their
+        meshes.  Materials are compared separately: they do not need a new mesh.
+        """
+        geo = self.geometry
+        if geo is None or self._mesh_record is None:
+            return []
+        shape, mesh, _ = _split_record(self._geometry_record())
+        old_shape, old_mesh, _ = _split_record(self._mesh_record)
+        if mesh is None and getattr(geo, 'mesh_on_demand', False) is True:
+            # not meshed yet: the solver would mesh it with these
+            mesh = as_saved({'op': 'generate_mesh', **geo._mesh_params,
+                             **self._beam_mesh_kwargs()})
+            mesh = {k: v for k, v in mesh.items() if v is not None}
+        diffs = deep_diff(old_shape, shape, path="history")
+        if mesh is not None and mesh != old_mesh:
+            diffs += deep_diff(old_mesh or {}, mesh, path="mesh")
+        if not diffs and self._geometry_replaced():
+            files = _cad_files(geo)
+            if None not in (files, self._mesh_files) and files != self._mesh_files:
+                diffs.append("the CAD file is another one")
+            own_mesh = getattr(geo, 'mesh', None)
+            replayed = (self._loaded_config is not None
+                        and type(geo).__module__.startswith('cavsim3d.'))
+            if (not diffs and not replayed and None not in (own_mesh, self._mesh)
+                    and not _same_mesh(own_mesh, self._mesh)):
+                diffs.append("its mesh is another one")
+            if not diffs:
+                self._seen = (geo, own_mesh)
+        return ["geometry changed:"] + [f"  {d}" for d in diffs] if diffs else []
 
     @staticmethod
     def _diff_items(diffs: List[str]) -> List[Item]:
@@ -171,6 +263,11 @@ class StoredResultsMixin:
         Saving only ``fds/`` left ``project.json``, the geometry and the mesh
         unwritten, so reopening the project found nothing to load.
         """
+        if self._stale_on_disk and self._project_path is not None:
+            # the saved results belong to an earlier geometry
+            for name in ('fom', 'foms'):
+                shutil.rmtree(Path(self._project_path) / 'fds' / name, ignore_errors=True)
+            self._stale_on_disk = False
         if self._project_ref is not None:
             self._project_ref.save()
         elif self._project_path is not None:
@@ -205,7 +302,7 @@ class StoredResultsMixin:
                 fds_path.mkdir(parents=True, exist_ok=True)
                 cfg = getattr(self._netlist_foms, '_config', {}) or {}
                 with open(fds_path / "config.json", "w") as f:
-                    json.dump(npz._jsonable(cfg), f, indent=2)
+                    json.dump(npz.as_saved(cfg), f, indent=2)
             return fds_path
 
         if path:
@@ -242,6 +339,8 @@ class StoredResultsMixin:
             "order": self.order,
             "nedelec": self.nedelec,
             "bc": self.bc,
+            # the walls named by the geometry; null if they were given instead
+            "geometry_bc": self._geometry_bc,
             "use_wave_impedance": self.use_wave_impedance,
             "is_compound": self.is_compound,
             "n_domains": self.n_domains,
@@ -268,7 +367,11 @@ class StoredResultsMixin:
                 or self._resonant_mode_cache
             ),
             "solver_history": self._solver_history,
-            "geometry_history": getattr(self.geometry, '_history', []),
+            # the geometry the mesh and the results belong to: not the current one
+            # if that changed since
+            "geometry_history": (self._mesh_record if self._mesh_record is not None
+                                 else self._geometry_record()),
+            "geometry_files": self._mesh_files,
             # the beam definition the stored beam results belong to
             "beam": ({"fingerprint": self._beam_fingerprint,
                       "setup": next(iter(self._beam_tilde.values())).get('setup')}
@@ -333,7 +436,7 @@ class StoredResultsMixin:
                        geometry: Optional[BaseGeometry] = None,
                        mesh=None,
                        order: int = 3,
-                       bc: str = 'default') -> 'FrequencyDomainSolver':
+                       bc: Optional[str] = None) -> 'FrequencyDomainSolver':
         """
         Load a solver state from a specific directory.
         
@@ -344,6 +447,9 @@ class StoredResultsMixin:
         geometry : BaseGeometry, optional
             The geometry associated with this solver. If None, we expect 
             the mesh to be available in the parent directory or provided via geometry.
+        bc : str, optional
+            The conducting walls given to the project. Without it they follow the
+            geometry when that is changed.
         """
         import json
         from pathlib import Path
@@ -360,7 +466,7 @@ class StoredResultsMixin:
         fds = cls(
             geometry=geometry,
             order=config.get("order", 3),
-            bc=config.get("bc"),
+            bc=config.get("bc") or '',
             use_wave_impedance=config.get("use_wave_impedance", True),
             nedelec=config.get("nedelec", "second"),
         )
@@ -368,6 +474,11 @@ class StoredResultsMixin:
         # Load matrices, snapshots, etc. from 'path'
         fds.mesh = mesh  # Set mesh before loading internals
         fds._load_internal(path, config)
+        if bc is None:
+            fds._geometry_bc = config.get("geometry_bc", fds.bc)
+        fds._mesh_record = config.get("geometry_history") or []
+        fds._mesh_files = config.get("geometry_files")
+        fds._seen = (None, None)
 
         # Restore log path if log file exists on disk
         log_file = path / "solve.log"
