@@ -260,18 +260,6 @@ class SolutionCache:
         )
         self._access_order.append(key)
     
-    def find_matching(
-        self, 
-        tag: ComponentTag, 
-        ignore_mesh: bool = False
-    ) -> List[CachedSolution]:
-        """Find all cached solutions matching the tag."""
-        matches = []
-        for cached in self._cache.values():
-            if cached.tag.matches(tag, ignore_mesh=ignore_mesh):
-                matches.append(cached)
-        return matches
-    
     def invalidate(self, tag: ComponentTag) -> bool:
         """Remove specific solution from cache."""
         key = tag.full_hash
@@ -341,8 +329,3 @@ def get_global_cache() -> SolutionCache:
     if _global_cache is None:
         _global_cache = SolutionCache()
     return _global_cache
-
-def set_global_cache(cache: SolutionCache) -> None:
-    """Set the global solution cache."""
-    global _global_cache
-    _global_cache = cache

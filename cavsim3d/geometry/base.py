@@ -11,8 +11,7 @@ from netgen.occ import OCCGeometry, X, Y, Z
 from ngsolve.webgui import Draw
 
 from .component_registry import (
-    TaggableMixin, ComputeMethod, 
-    get_global_cache, CachedSolution
+    TaggableMixin, ComputeMethod
 )
 import cavsim3d.utils.printing as pr
 import cavsim3d.utils.progress as live
@@ -554,23 +553,6 @@ class BaseGeometry(ABC, TaggableMixin, pr.Viewable):
 
     # === Caching helpers ===
     
-    def get_cached_solution(self) -> Optional[CachedSolution]:
-        """Get cached solution if available."""
-        return get_global_cache().get(self.tag)
-    
-    def has_cached_solution(self) -> bool:
-        """Check if a cached solution exists."""
-        return self.tag in get_global_cache()
-    
-    def cache_solution(self, solution_data: Any, **metadata) -> None:
-        """Store a solution in the cache."""
-        get_global_cache().store(
-            self.tag,
-            solution_data,
-            self.compute_method,
-            **metadata
-        )
-
     # === Keep all other methods from the original base.py ===
     # (define_ports, validate_boundaries, get_boundary_normal, etc.)
     

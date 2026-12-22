@@ -239,8 +239,10 @@ No version has been released yet. The entries compare with the code published on
 - Functions nothing used, among them `solver.compare_with()`, `cascade_s_matrices()`,
   `get_s_matrix()`, `get_z_matrix()`, `get_s_phase()`, `get_z_phase()` (use `S_dict`
   and `Z_dict`), `plot_eigenmodes()` (use `plot_eigenmode()`),
-  `ConvergencePlotter`, `WaveImpedancePlotter`, the `..._TE11` shortcuts of `CWGAnalytical`,
-  and `save_parts_inventory()`, `show_planes_only()`, `show_colored_solids()` and
+  `ConvergencePlotter`, `WaveImpedancePlotter`, the `..._TE11` shortcuts and
+  `list_cutoff_frequencies()` of `CWGAnalytical`, `compare_port_eigenmodes()` of
+  `RWGAnalytical`, `cache_solution()`, `get_cached_solution()` and `has_cached_solution()` of
+  a geometry, and `save_parts_inventory()`, `show_planes_only()`, `show_colored_solids()` and
   `color_solids()` of imported CAD geometry.
 - The Dockerfile, which no workflow used.
 

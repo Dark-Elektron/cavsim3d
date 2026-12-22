@@ -888,35 +888,6 @@ class CWGAnalytical(PlotMixin):
               [(i, f"{f:.6f}", f"{k:.4f}", mode_string)
                for i, (f, k, mode_string, _) in enumerate(results, 1)])
 
-    def list_cutoff_frequencies(
-        self,
-        n_max: int = 5,
-        m_max: int = 5
-    ) -> List[Dict]:
-        """Get list of cutoff frequencies sorted by value."""
-        modes = []
-
-        for n in range(n_max + 1):
-            for m in range(1, m_max + 1):
-                f_c_ghz = self.cutoff_frequency_TE(n, m)
-                modes.append({
-                    'type': 'TE', 'n': n, 'm': m,
-                    'label': f'TE{n}{m}', 'fc': f_c_ghz,
-                    'kc': self.cutoff_wavenumber_TE(n, m)
-                })
-
-        for n in range(n_max + 1):
-            for m in range(1, m_max + 1):
-                f_c_ghz = self.cutoff_frequency_TM(n, m)
-                modes.append({
-                    'type': 'TM', 'n': n, 'm': m,
-                    'label': f'TM{n}{m}', 'fc': f_c_ghz,
-                    'kc': self.cutoff_wavenumber_TM(n, m)
-                })
-
-        modes.sort(key=lambda x: x['fc'])
-        return modes
-
     # =========================================================================
     # PlotMixin interface — lazy compute + required properties
     # =========================================================================
