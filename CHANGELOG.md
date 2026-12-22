@@ -240,10 +240,13 @@ No version has been released yet. The entries compare with the code published on
   `get_s_matrix()`, `get_z_matrix()`, `get_s_phase()`, `get_z_phase()` (use `S_dict`
   and `Z_dict`), `plot_eigenmodes()` (use `plot_eigenmode()`),
   `ConvergencePlotter`, `WaveImpedancePlotter`, the `..._TE11` shortcuts and
-  `list_cutoff_frequencies()` of `CWGAnalytical`, `compare_port_eigenmodes()` of
-  `RWGAnalytical`, `cache_solution()`, `get_cached_solution()` and `has_cached_solution()` of
-  a geometry, and `save_parts_inventory()`, `show_planes_only()`, `show_colored_solids()` and
-  `color_solids()` of imported CAD geometry.
+  `list_cutoff_frequencies()` of `CWGAnalytical`, `port_eigenmodes()` and
+  `compare_port_eigenmodes()` of `RWGAnalytical`, and `save_parts_inventory()`,
+  `show_planes_only()`, `show_colored_solids()` and `color_solids()` of imported CAD
+  geometry.
+- The in-memory solution cache (`SolutionCache`, `get_global_cache()`) and the geometry
+  methods for it, `cache_solution()`, `get_cached_solution()` and `has_cached_solution()`.
+  Nothing stored solutions in it. Finished results are read from the project folder.
 - The Dockerfile, which no workflow used.
 
 ### Fixed

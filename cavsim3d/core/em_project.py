@@ -166,18 +166,12 @@ class EMProject(pr.Viewable):
                     f"handle). Close anything using it and retry, or delete it manually."
                 )
 
-        # A fresh project must also start from a clean in-memory state: the
-        # solution cache and timing registry are module-level singletons that
-        # otherwise survive across project re-creations in the same kernel and
-        # can return stale results.  NOTE: this does NOT reload edited library
-        # code — in Jupyter, changes to cavsim3d source only take effect after a
-        # kernel restart or `%autoreload 2`.
+        # A fresh project must also start with no timings: their registry is a
+        # module-level singleton that otherwise survives across project
+        # re-creations in the same kernel.  NOTE: this does NOT reload edited
+        # library code — in Jupyter, changes to cavsim3d source only take effect
+        # after a kernel restart or `%autoreload 2`.
         if overwrite:
-            try:
-                from cavsim3d.geometry.component_registry import get_global_cache
-                get_global_cache().clear()
-            except Exception:
-                pass
             from cavsim3d.utils.timing import get_timing_registry
             get_timing_registry().clear()
             
