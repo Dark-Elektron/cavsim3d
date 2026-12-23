@@ -268,6 +268,26 @@ No version has been released yet. The entries compare with the code published on
   as a tuple or a numpy array. These were solved again each time.
 - `geo.define_ports(zmin=True, zmax=True)`, which several warnings recommend, did nothing.
   It now makes the flat end faces ports and the other outer faces walls.
+- `name_faces_by_position()` on a CAD import kept the former ports, so two faces could
+  share the name `port1`, and the names were lost on reopening. The two ends are now the
+  model's only ports, as with `define_ports()`.
+- A port that spans several solids of a CAD file was taken for a port between two
+  domains: the model had no external port, and S was empty. Results saved that way are not
+  used, and reopening the project says so.
+- A port named in a CAD file (as in CST exports) that spans several solids became a port on
+  only one of them; the rest of the opening was a wall. It now covers the whole opening. A
+  project saved before needs a new mesh for it (`proj.generate_mesh()`).
+- Joining the domains of a model that is cut through several materials now warns when the
+  cut carries fewer modes than propagate there.
+- A port filled with several materials under one name was solved, without a word, as if
+  the largest permittivity filled it. This is now a warning. If the conductor edges are
+  named (`qtem_conductor_bbnd`), the port is solved as quasi-TEM.
+- `Assembly.translate()` did not move a part placed by the layout, `Assembly.rotate()`
+  and `flip=True` stopped with a `TypeError`, and neither `rotate()` nor `translate()` was
+  kept on reopening. Both now apply to glued parts, add up over several calls, and make
+  `solve()` ask for a new mesh. For coupled parts they raise a `ValueError`.
+- `generate_mesh()` of an assembly that was changed after meshing, for example by another
+  `add()`, meshed the old parts.
 - After reopening a project and changing its materials, `reduce()` used the matrices of the
   old materials.
 - A geometry without wall names stopped with an unrelated `AttributeError` instead of the

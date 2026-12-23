@@ -597,9 +597,9 @@ class BaseGeometry(ABC, pr.Viewable):
         are, such as the open sides of a :class:`MicrostripLine`; where it does not,
         every outer face that is no port conducts.
 
-        A port is one opening filled with one material.  One filled with several needs
-        a name per material (``port1_substrate``, ``port1_air``), given in the
-        geometry's own ``build()``; those names are kept.
+        A port is one opening filled with one material.  For a microstrip or stripline,
+        which hold several, see ``docs/how-to/microstrip.md``; faces named per material
+        (``port1_substrate``, ``port1_air``) keep that part of their names.
 
         >>> geo.define_ports(zmin=True, zmax=True)
         >>> geo.define_ports(xmin='port_in', xmax='port_out')

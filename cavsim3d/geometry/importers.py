@@ -19,7 +19,8 @@ from OCC.Core.TopoDS import TopoDS_Compound, TopoDS_Shape, topods
 from OCC.Core.BRep import BRep_Builder
 from OCC.Core.BRepTools import breptools
 from OCC.Core.TopExp import TopExp_Explorer
-from OCC.Core.TopAbs import TopAbs_SOLID, TopAbs_FACE, TopAbs_IN, TopAbs_ON
+from OCC.Core.TopAbs import TopAbs_SOLID, TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_OUT
+from OCC.Core.BRepClass import BRepClass_FaceClassifier
 from OCC.Core.BRepClass3d import BRepClass3d_SolidClassifier
 from OCC.Core.Bnd import Bnd_Box
 from OCC.Core.BRepBndLib import brepbndlib
@@ -58,7 +59,7 @@ def _check_occt_pairing() -> None:
 _check_occt_pairing()
 
 # Netgen/NGSolve imports — must come after OCC imports
-from netgen.occ import OCCGeometry, Glue, X, Y, Z
+from netgen.occ import OCCGeometry, Glue
 from netgen.webgui import Draw as NetgenDraw
 
 from .base import (BaseGeometry, MATERIAL_DEFAULTS, _display_webgui_fallback,
@@ -189,6 +190,18 @@ def get_face_properties(face: TopoDS_Shape) -> dict:
     }
 
 
+def get_plane_faces(shape: TopoDS_Shape) -> List[TopoDS_Shape]:
+    """The plane faces of an OCC shape."""
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    faces = []
+    while explorer.More():
+        fp = get_face_properties(topods.Face(explorer.Current()))
+        if fp["is_planar"]:
+            faces.append(fp["face"])
+        explorer.Next()
+    return faces
+
+
 def get_port_shape_properties(port_shape: TopoDS_Shape) -> Optional[dict]:
     """Get the largest planar face from a port shell shape."""
     explorer = TopExp_Explorer(port_shape, TopAbs_FACE)
@@ -200,6 +213,37 @@ def get_port_shape_properties(port_shape: TopoDS_Shape) -> Optional[dict]:
     if planar:
         return max(planar, key=lambda x: x["area"])
     return max(faces, key=lambda x: x["area"]) if faces else None
+
+
+def _lies_in(face, openings: List[TopoDS_Shape], tol: float) -> bool:
+    """Whether a netgen face lies inside one of the plane OCC faces *openings*.
+
+    Points along its edges decide: all lie in the opening and some of them away from
+    its rim.  A face that fills a hole of the opening touches only the rim.
+    """
+    center = gp_Pnt(*face.center)
+    openings = [o for o in openings
+                if BRepAdaptor_Surface(topods.Face(o)).Plane().Distance(center) <= tol]
+    if not openings:
+        return False
+    points = []
+    for edge in face.edges:
+        if edge.mass <= tol:
+            continue           # an edge without length has no curve: Value() crashes
+        lo, hi = edge.parameter_interval
+        points += [gp_Pnt(*edge.Value(lo + q * (hi - lo))) for q in (0.1, 0.35, 0.6, 0.85)]
+    for opening in openings:
+        plane = BRepAdaptor_Surface(topods.Face(opening)).Plane()
+        if any(plane.Distance(p) > tol for p in points):
+            continue
+        states = set()
+        for p in points:
+            classifier = BRepClass_FaceClassifier()
+            classifier.Perform(topods.Face(opening), p, tol)
+            states.add(classifier.State())
+        if TopAbs_OUT not in states and TopAbs_IN in states:
+            return True
+    return False
 
 
 def faces_coincide(
@@ -1863,6 +1907,7 @@ class OCCImporter(BaseGeometry):
                 "center": (mc.X(), mc.Y(), mc.Z()),
                 "normal": (n.X(), n.Y(), n.Z()),
                 "area": best_match["area"],
+                "opening": get_plane_faces(port_shape),
             })
 
         # Now apply port names to netgen geometry
@@ -1905,7 +1950,9 @@ class OCCImporter(BaseGeometry):
         """Apply matched port names to netgen geometry faces.
 
         For each matched port, find the netgen face whose centroid and
-        normal match the OCC-level match, and rename it.
+        normal match the OCC-level match, and rename it.  Where several solids
+        meet the opening of the port, each has a face of its own there: all of
+        them are the port.
         """
         if not self._matched_ports or self.geo is None:
             return
@@ -1931,6 +1978,11 @@ class OCCImporter(BaseGeometry):
                 except Exception:
                     continue
 
+        solids_at = {}
+        for nf in netgen_faces:
+            solids_at[nf["face"]] = solids_at.get(nf["face"], 0) + 1
+
+        found = []
         for port in self._matched_ports:
             pc = port["center"]
             best_face = None
@@ -1954,8 +2006,18 @@ class OCCImporter(BaseGeometry):
                     best_is_pec = is_pec
 
             if best_face is not None:
-                best_face.name = port["name"]
-                best_face.col = (1, 0, 0)
+                found.append((port, best_face))
+
+        taken = {face for _, face in found}
+        for port, best_face in found:
+            tol = 1e-4 * np.sqrt(port["area"])
+            rest = [face for face, n in solids_at.items()
+                    if face not in taken and n == solids_at[best_face]
+                    and _lies_in(face, port["opening"], tol)]
+            taken.update(rest)
+            for face in (best_face, *rest):
+                face.name = port["name"]
+                face.col = (1, 0, 0)
 
     def _clear_port_names(self, keep=()) -> List[str]:
         """Rename every port face not in *keep* back to a wall or interface.
@@ -2324,6 +2386,7 @@ class OCCImporter(BaseGeometry):
                 "center": (c.X(), c.Y(), c.Z()),
                 "normal": (n.X(), n.Y(), n.Z()) if n else (0, 0, 0),
                 "area": gf["area"],
+                "opening": [gf["face"]] if gf["is_planar"] else [],
             })
 
         cleared = self._clear_port_names(keep=self._internal_ports)
@@ -2450,14 +2513,17 @@ class OCCImporter(BaseGeometry):
             port_prefix: str = 'port'
     ) -> 'OCCImporter':
         """
-        Name faces based on their position along an axis.
+        Make the two ends of the model along an axis its ports.
+
+        The same as ``define_ports(xmin=True, xmax=True)`` for ``axis='X'``: every
+        other external port becomes a wall, and the mesh is dropped if a port changes.
 
         Parameters
         ----------
         axis : str
             Axis to use for ordering ('X', 'Y', or 'Z')
         port_prefix : str
-            Prefix for port names
+            Prefix for port names; it has to start with ``'port'``
 
         Returns
         -------
@@ -2465,22 +2531,12 @@ class OCCImporter(BaseGeometry):
         """
         if self.geo is None:
             raise ValueError("Geometry not built. Call build() first.")
-
-        axis_map = {'X': X, 'Y': Y, 'Z': Z}
-        if axis.upper() not in axis_map:
+        ends = str(axis).lower()
+        if ends not in ('x', 'y', 'z'):
             raise ValueError(f"Invalid axis: {axis}. Use 'X', 'Y', or 'Z'.")
-
-        ax = axis_map[axis.upper()]
-
-        try:
-            self.geo.faces.Min(ax).name = f"{port_prefix}1"
-            self.geo.faces.Min(ax).col = (1, 0, 0)
-            self.geo.faces.Max(ax).name = f"{port_prefix}2"
-            self.geo.faces.Max(ax).col = (1, 0, 0)
-        except Exception as e:
-            pr.warning(f"The end faces along {axis} cannot be named as ports", exc=e)
-
-        return self
+        first, last = ((True, True) if port_prefix == 'port'
+                       else (f'{port_prefix}1', f'{port_prefix}2'))
+        return self.define_ports(**{f'{ends}min': first, f'{ends}max': last})
 
     # ==================== MATERIAL ASSIGNMENT ====================
 

@@ -473,7 +473,18 @@ class StoredResultsMixin:
         
         # Load matrices, snapshots, etc. from 'path'
         fds.mesh = mesh  # Set mesh before loading internals
-        fds._load_internal(path, config)
+        lost = (sorted(set(config.get("internal_ports") or []) & set(fds._external_ports))
+                if mesh is not None else [])
+        if lost:
+            # saved when a port over several solids lying side by side counted as internal
+            pr.warning(f"The saved results leave out {pr.listed(lost)}",
+                       context=fds._subject(),
+                       note="They were saved by an older version, which took a port over "
+                            "several solids for one between two domains. They are not used.",
+                       hint="Call `proj.fds.solve(...)` again.")
+            fds._stale_on_disk = True
+        else:
+            fds._load_internal(path, config)
         if bc is None:
             fds._geometry_bc = config.get("geometry_bc", fds.bc)
         fds._mesh_record = config.get("geometry_history") or []

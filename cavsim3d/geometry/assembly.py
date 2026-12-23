@@ -12,7 +12,7 @@ import json
 import shutil
 from pathlib import Path
 
-from netgen.occ import OCCGeometry, Glue, X, Y, Z, Axes
+from netgen.occ import OCCGeometry, Glue, X, Y, Z, Axis
 from ngsolve.webgui import Draw
 from ngsolve import Mesh
 
@@ -77,6 +77,39 @@ class Transform3D:
         )
 
 
+def _three(what: str, values) -> Tuple[float, float, float]:
+    """*values* as three floats."""
+    try:
+        x, y, z = (float(v) for v in values)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} needs three numbers (x, y, z), got {values!r}") from None
+    return x, y, z
+
+
+def _rotate_shape(shape, transform: Transform3D):
+    """*shape* turned by the angles of *transform* (degrees, about z, then y, then
+    x), around its rotation centre or, without one, the middle of the shape."""
+    center = transform.rotation_center
+    if center is None:
+        lo, hi = shape.bounding_box
+        center = tuple((lo[i] + hi[i]) / 2 for i in range(3))
+    for axis, angle in zip((Z, Y, X), reversed(transform.rotation)):
+        if abs(angle) > 1e-12:
+            shape = shape.Rotate(Axis(tuple(center), axis), float(angle))
+    return shape
+
+
+class _Turned(BaseGeometry):
+    """A part's shape as it is turned in the assembly, to measure it."""
+
+    def __init__(self, geo):
+        super().__init__()
+        self.geo = geo
+
+    def build(self) -> None:
+        pass
+
+
 @dataclass
 class ComponentEntry:
     """Entry for a component in the assembly."""
@@ -88,13 +121,25 @@ class ComponentEntry:
     aligned_port: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     explicit_position: bool = False   # add(position=...) given -> layout anchor
+    offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)   # moved by translate()
+
+    @property
+    def turned(self) -> bool:
+        return any(abs(r) > 1e-12 for r in self.transform.rotation)
+
+    def as_placed(self):
+        """The geometry, turned as in the assembly (its position is not applied)."""
+        shape = getattr(self.geometry, 'geo', None)
+        if not self.turned or shape is None:
+            return self.geometry
+        return _Turned(_rotate_shape(shape, self.transform))
 
     def __post_init__(self):
         if self.original_bounds is None:
             self.original_bounds = self._compute_bounds()
     
     def _compute_bounds(self) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-        geo = self.geometry
+        geo = self.as_placed()
         if isinstance(geo, (str, Path)) or hasattr(geo, 'project_path'):
             # Netlist reference to an existing project: no geometry to measure.
             return ((0, 0, 0), (1, 1, 1))
@@ -395,8 +440,7 @@ class Assembly(BaseGeometry):
         else:
             self._component_order.append(key)
         
-        self._layout_computed = False
-        self._is_built = False
+        self._changed()
         self._record(
             'add',
             name=name,
@@ -545,11 +589,10 @@ class Assembly(BaseGeometry):
             raise ValueError("n must be >= 1")
 
         old = self._components[key]
-        rotation = old.transform.rotation
-        if flip and not _is_netlist_ref(geometry):
-            rotation = _FLIP_ROTATION[self.main_axis]
-        elif not flip and old.metadata.get('flip'):
-            rotation = (0.0, 0.0, 0.0)
+        # A rotation by rotate() stays; that of flip=True follows the new part
+        turn = int(flip and not _is_netlist_ref(geometry)) - int(bool(old.metadata.get('flip')))
+        rotation = tuple(r + turn * f for r, f in zip(old.transform.rotation,
+                                                      _FLIP_ROTATION[self.main_axis]))
         self._prepare_component(key, geometry)
 
         metadata = {**old.metadata, 'n': int(n)}
@@ -561,14 +604,15 @@ class Assembly(BaseGeometry):
             key=key,
             base_name=old.base_name,
             transform=Transform3D(translation=old.transform.translation
-                                  if old.explicit_position else (0.0, 0.0, 0.0),
-                                  rotation=rotation),
+                                  if old.explicit_position else old.offset,
+                                  rotation=rotation,
+                                  rotation_center=old.transform.rotation_center),
             aligned_port=old.aligned_port,
             metadata=metadata,
             explicit_position=old.explicit_position,
+            offset=old.offset,
         )
-        self._layout_computed = False
-        self._is_built = False
+        self._changed()
         self._record(
             'replace',
             ref=ref,
@@ -579,6 +623,13 @@ class Assembly(BaseGeometry):
             flip=bool(flip),
         )
         return self
+
+    def _changed(self) -> None:
+        """The parts or their places changed: the shape and mesh are made again."""
+        self._layout_computed = False
+        self._is_built = False
+        self.geo = None
+        self.mesh = None
 
     def _prepare_component(self, name: str, geometry) -> None:
         """Build a component on the way in, as add() does."""
@@ -605,8 +656,7 @@ class Assembly(BaseGeometry):
             raise ValueError(f"main axis must be 'X', 'Y' or 'Z', got {axis!r}")
         self.main_axis = axis
         self._main_axis_is_default = False
-        self._layout_computed = False
-        self._is_built = False
+        self._changed()
         self._record('set_main_axis', axis=axis)
         return self
 
@@ -722,45 +772,64 @@ class Assembly(BaseGeometry):
                     del self._base_name_groups[base_name]
                     del self._base_name_counts[base_name]
         
-        self._layout_computed = False
-        self._is_built = False
+        self._changed()
         
         self._record('remove', ref=ref)
         
         return self
 
+    def _movable(self, ref: str, what: str) -> ComponentEntry:
+        entry = self._components[self._resolve_component_ref(ref)]
+        if self.resolved_mesh_strategy()[0] == 'coupled':
+            raise ValueError(f"'{ref}' cannot be {what}: the parts of this chain are coupled "
+                             "through their port modes, which decide where they sit.")
+        return entry
+
     def rotate(
-        self, 
-        ref: str, 
+        self,
+        ref: str,
         angles: Tuple[float, float, float],
         center: Optional[Tuple[float, float, float]] = None
     ) -> 'Assembly':
-        """Apply rotation to a component."""
-        key = self._resolve_component_ref(ref)
-        entry = self._components[key]
-        current = entry.transform.rotation
+        """Turn a glued part by ``angles`` (degrees about x, y and z).
+
+        It turns about z first, then y, then x, around ``center`` (metres, in the
+        part's own coordinates) or, without it, around its middle.  The angles of
+        several calls add up, and the last call's ``center`` holds for all of them.
+        The parts joined to it are placed against the turned part.  Call
+        :meth:`generate_mesh` afterwards.
+        """
+        entry = self._movable(ref, 'rotated')
+        angles = _three('rotate(): angles', angles)
+        center = None if center is None else _three('rotate(): center', center)
         entry.transform = Transform3D(
             translation=entry.transform.translation,
-            rotation=tuple(c + a for c, a in zip(current, angles)),
+            rotation=tuple(c + a for c, a in zip(entry.transform.rotation, angles)),
             rotation_center=center
         )
-        self._layout_computed = False
-        self._is_built = False
+        self._changed()
+        self._record('rotate', ref=ref, angles=angles, center=center)
         return self
-    
+
     def translate(self, ref: str, offset: Tuple[float, float, float]) -> 'Assembly':
-        """Apply translation to a component."""
-        key = self._resolve_component_ref(ref)
-        entry = self._components[key]
-        current = entry.transform.translation
-        entry.transform = Transform3D(
-            translation=tuple(c + o for c, o in zip(current, offset)),
-            rotation=entry.transform.rotation,
-            rotation_center=entry.transform.rotation_center
-        )
-        self._layout_computed = False
-        self._is_built = False
+        """Move a glued part by ``offset`` (metres) from its place in the chain.
+
+        The parts that follow it move along.  Call :meth:`generate_mesh` afterwards.
+        """
+        entry = self._movable(ref, 'moved')
+        offset = _three('translate(): offset', offset)
+        entry.offset = tuple(a + b for a, b in zip(entry.offset, offset))
+        self._shift(entry, offset)      # kept where the layout does not place the part
+        self._changed()
+        self._record('translate', ref=ref, offset=offset)
         return self
+
+    @staticmethod
+    def _shift(entry: ComponentEntry, offset) -> None:
+        t = entry.transform
+        entry.transform = Transform3D(
+            translation=tuple(float(a + b) for a, b in zip(t.translation, offset)),
+            rotation=t.rotation, rotation_center=t.rotation_center)
 
     # =========================================================================
     # Index-based Access
@@ -811,6 +880,10 @@ class Assembly(BaseGeometry):
             self._layout_computed = True
             return self
         
+        for entry in self._components.values():
+            if not _is_netlist_ref(entry.geometry):
+                entry.original_bounds = entry._compute_bounds()
+
         # The first component and any explicitly positioned one are anchors.
         positioned = {self._component_order[0]} | {
             k for k, e in self._components.items() if e.explicit_position}
@@ -827,11 +900,15 @@ class Assembly(BaseGeometry):
                     pending.remove(conn)
                 elif conn.from_key in positioned:
                     self._position_connected(conn)
+                    self._shift(self._components[conn.to_key],
+                                self._components[conn.to_key].offset)
                     positioned.add(conn.to_key)
                     pending.remove(conn)
                     progress = True
                 elif conn.to_key in positioned:
                     self._position_connected_reverse(conn)
+                    self._shift(self._components[conn.from_key],
+                                self._components[conn.from_key].offset)
                     positioned.add(conn.from_key)
                     pending.remove(conn)
                     progress = True
@@ -842,6 +919,7 @@ class Assembly(BaseGeometry):
             if key not in positioned:
                 if i > 0:
                     self._position_after(key, self._component_order[i - 1])
+                    self._shift(self._components[key], self._components[key].offset)
                 positioned.add(key)
         
         self._layout_computed = True
@@ -854,11 +932,12 @@ class Assembly(BaseGeometry):
     ) -> Optional[Tuple[float, float, float]]:
         """Get port position in local coordinates using physical bounds."""
         # Refresh physical bounds for better precision if possible
-        if (not isinstance(entry.geometry, Assembly)
-                and getattr(entry.geometry, 'geo', None) is not None):
-            z_min, z_max = entry.geometry.get_physical_bounds('Z')
-            x_min, x_max = entry.geometry.get_physical_bounds('X')
-            y_min, y_max = entry.geometry.get_physical_bounds('Y')
+        part = entry.as_placed()
+        if (not isinstance(part, Assembly)
+                and getattr(part, 'geo', None) is not None):
+            z_min, z_max = part.get_physical_bounds('Z')
+            x_min, x_max = part.get_physical_bounds('X')
+            y_min, y_max = part.get_physical_bounds('Y')
             pmin = (x_min, y_min, z_min)
             pmax = (x_max, y_max, z_max)
         else:
@@ -1025,17 +1104,17 @@ class Assembly(BaseGeometry):
         if not self._components:
             raise ValueError("No components in assembly")
         
+        # The layout measures the sub-assemblies, so build them first
+        for entry in self._components.values():
+            if entry.is_assembly and not entry.geometry._is_built:
+                entry.geometry.build()
+
         self.compute_layout()
         
         # NEW: Snap interfaces to compensate for CAD inaccuracies
         self._snap_interfaces()
         
         shapes = []
-        # Build sub-assemblies first
-        for entry in self._components.values():
-            if entry.is_assembly and not entry.geometry._is_built:
-                entry.geometry.build()
-        
         # Collect transformed shapes.
         #
         # Each component's solids keep the material names they were assigned
@@ -1084,6 +1163,13 @@ class Assembly(BaseGeometry):
                       note=layout.note)
         strategy, _ = self.resolved_mesh_strategy()
         if strategy == 'coupled':
+            moved = [e.key for e in self._components.values()
+                     if any(e.offset) or (e.turned and not e.metadata.get('flip'))]
+            if moved:
+                pr.warning(f"The rotation or translation of {pr.listed(moved)} is not used",
+                           note="These parts are coupled through their port modes, which "
+                                "decide where they sit.",
+                           hint="`asm.set_mesh_strategy('glued')` meshes the parts as placed.")
             seen = set()
             for entry in self._components.values():
                 part = entry.geometry
@@ -1270,13 +1356,14 @@ class Assembly(BaseGeometry):
                 continue
                 
             # Get BIT-PRECISE physical extremes from extreme faces
-            from_extremes = from_entry.geometry.get_extreme_faces(self.main_axis)
-            to_extremes = to_entry.geometry.get_extreme_faces(self.main_axis)
+            from_part, to_part = from_entry.as_placed(), to_entry.as_placed()
+            from_extremes = from_part.get_extreme_faces(self.main_axis)
+            to_extremes = to_part.get_extreme_faces(self.main_axis)
             
             if 'max' not in from_extremes or 'min' not in to_extremes:
                 # Fallback to physical bounds if no extreme face identified
-                _, pmax_from = from_entry.geometry.get_physical_bounds(self.main_axis)
-                pmin_to, _ = to_entry.geometry.get_physical_bounds(self.main_axis)
+                _, pmax_from = from_part.get_physical_bounds(self.main_axis)
+                pmin_to, _ = to_part.get_physical_bounds(self.main_axis)
             else:
                 pmax_from = from_extremes['max'][0]
                 pmin_to = to_extremes['min'][0]
@@ -1284,10 +1371,12 @@ class Assembly(BaseGeometry):
             world_max_from = pmax_from + from_entry.transform.translation[axis_idx]
             world_min_to = pmin_to + to_entry.transform.translation[axis_idx]
             
-            # Snap to the gap the user asked for (0 unless add(after=(ref, gap))),
-            # so only CAD inaccuracies are removed, not intended spacing.
-            intended = next((c.gap for c in self._connections
-                             if {c.from_key, c.to_key} == {from_key, to_key}), 0.0)
+            # Snap to the gap the user asked for (0 unless add(after=(ref, gap)) or
+            # translate() along the axis), so only CAD inaccuracies are removed, not
+            # intended spacing.
+            intended = to_entry.offset[axis_idx] + next(
+                (c.gap for c in self._connections
+                 if {c.from_key, c.to_key} == {from_key, to_key}), 0.0)
             gap = world_min_to - world_max_from - intended
             
             # SNAP SAFETY: If the gap is massive, something is wrong with face detection
@@ -1537,25 +1626,9 @@ class Assembly(BaseGeometry):
             return shape.Move((0.0, 0.0, 0.0))
 
         result = shape
-        
-        rx, ry, rz = transform.rotation
-        if abs(rx) > 1e-12 or abs(ry) > 1e-12 or abs(rz) > 1e-12:
-            if transform.rotation_center:
-                center = transform.rotation_center
-            else:
-                try:
-                    bb = shape.bounding_box
-                    center = tuple((bb[0][i] + bb[1][i]) / 2 for i in range(3))
-                except Exception:
-                    center = (0, 0, 0)
-            
-            if abs(rz) > 1e-12:
-                result = result.Rotate(Axes(center, Z), rz)
-            if abs(ry) > 1e-12:
-                result = result.Rotate(Axes(center, Y), ry)
-            if abs(rx) > 1e-12:
-                result = result.Rotate(Axes(center, X), rx)
-        
+        if any(abs(r) > 1e-12 for r in transform.rotation):
+            result = _rotate_shape(shape, transform)
+
         tx, ty, tz = transform.translation
         if abs(tx) > 1e-12 or abs(ty) > 1e-12 or abs(tz) > 1e-12:
             result = result.Move((tx, ty, tz))

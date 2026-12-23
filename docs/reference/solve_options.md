@@ -38,7 +38,7 @@ config written for the full-order solve: its full-order options have no effect t
 | `mode_source` | `"analytic"`, `"numeric"` | `"analytic"` | port modes of external ports: closed form (rectangular, circular, coaxial) or a 2D eigenproblem on the port face |
 | `mode_source_internal` | `"analytic"`, `"numeric"` | `"analytic"` | the same for internal ports between parts |
 | `impedance_reference` | `"line"`, `"wave"` | `"line"` | reference impedance of TEM ports; TE/TM modes always use their wave impedance |
-| `qtem_ports` | list of str | auto | ports solved as quasi-TEM (inhomogeneous cross-section, e.g. microstrip); detected automatically when a port face has several materials |
+| `qtem_ports` | list of str | auto | ports solved as quasi-TEM (inhomogeneous cross-section, e.g. microstrip); detected automatically when a port holds several materials and its faces are named per material or its conductor edges are given |
 | `qtem_conductor_bbnd` | str | from the geometry | conductor edges on the port plane, e.g. `"microstrip_edges|ground_edges"` |
 | `qtem_voltage_path` | – | from the geometry | integration path of the line voltage for the power-voltage impedance |
 

@@ -1937,6 +1937,9 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
                     } for m in ck[p]}
             struct.port_fingerprints = fp
             struct.port_geometry = _port_geometry_record(ps, domain_ports) or None
+            struct.port_media = {p: {"eps": float(ps._port_media_eps_for(p)),
+                                     "mu": float(ps._port_media_mu_for(p))}
+                                 for p in domain_ports}
         band = (getattr(self, '_band', None)
                 or _band_record(getattr(self.solver, 'frequencies', None)))
         if band is not None:
@@ -1978,6 +1981,12 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             raise ValueError(
                 "Single-domain ROM requires 'others' parameter for concatenation"
             )
+
+        if others is None and hasattr(self.solver, '_mixed_ports'):
+            from cavsim3d.solvers.concat.netlist import _warn_unresolved_join_modes
+            mixed = self.solver._mixed_ports()
+            _warn_unresolved_join_modes(
+                structures, [c for c in connections if c[0][1] in mixed], cut=True)
 
         # Pass mesh and solver_ref for field reconstruction
         from cavsim3d.solvers.concatenation import ConcatenatedSystem

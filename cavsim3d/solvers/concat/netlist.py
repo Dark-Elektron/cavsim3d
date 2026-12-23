@@ -159,15 +159,17 @@ def _n_propagating(geom: dict, fmax_hz: float, eps: float = 1.0,
     return None
 
 
-def _warn_unresolved_join_modes(structures, connections) -> None:
+def _warn_unresolved_join_modes(structures, connections, cut: bool = False) -> None:
     """Warn when a join carries fewer modes than propagate at the band's top.
 
     A mode that is not carried sees a magnetic wall at the join and is fully
     reflected there, so the coupled result is wrong wherever it propagates.
+    With ``cut`` the joins are cuts of one model through several materials: both
+    sides are one port, and the count is that of the largest permittivity.
     """
     seen = set()
     for (ia, pa), (ib, pb) in connections:
-        for s, p in ((structures[ia], pa), (structures[ib], pb)):
+        for s, p in ((structures[ia], pa), (structures[ib], pb))[:1 if cut else 2]:
             key = (getattr(s, 'base_domain', s.domain), p)
             if key in seen:
                 continue
@@ -180,7 +182,15 @@ def _warn_unresolved_join_modes(structures, connections) -> None:
             n_prop = _n_propagating(geom, float(band['fmax_GHz']) * 1e9,
                                     media.get('eps', 1.0), media.get('mu', 1.0))
             n_have = len(s.port_modes.get(p, {}))
-            if n_prop and n_have < n_prop:
+            if cut and n_prop and n_have < n_prop:
+                pr.warning(
+                    f"Few port modes at a cut through several materials: {n_have} of {n_prop}",
+                    context=(p, f"below {band['fmax_GHz']:g} GHz"),
+                    note="The field there is made up of the modes of an evenly filled "
+                         "cross-section. Those left out are reflected at the cut.",
+                    hint=f"Solve with `nportmodes={{{p!r}: {n_prop}, ...}}`, or cut where the "
+                         f"cross-section holds one material.")
+            elif n_prop and n_have < n_prop:
                 pr.warning(
                     f"Fewer port modes than propagate at a join: {n_have} of {n_prop}",
                     context=(key[0], p, f"below {band['fmax_GHz']:g} GHz"),

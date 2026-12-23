@@ -88,6 +88,10 @@ proj.generate_mesh(maxh=0.04)
 `add_splitting_plane_at_x` and `add_splitting_plane_at_y` cut across the other axes. The cut
 faces become internal ports, and `solve()` then solves each domain on its own.
 
+Cut where the cross-section holds one material if you can. A cut through several materials
+needs many port modes (`nportmodes={"port2": 14, "default": 1}`) to join the domains
+accurately; joining warns when there are fewer than propagate.
+
 ## Mesh an imported model
 
 ```python

@@ -29,7 +29,9 @@ proj.fds.solve(fmin=1.0, fmax=6.0, nsamples=11, nportmodes=1,
 
 Each end face is split by material (`port1_substrate`, `port1_air`); faces sharing a
 `portN` prefix are grouped into one logical port, `port1`. A port whose cross-section has
-more than one material is solved as quasi-TEM even without `qtem_ports`. The conductor
+more than one material is solved as quasi-TEM even without `qtem_ports`, provided its
+conductor edges are named. A port under a single name without them is solved as if its
+largest permittivity filled it, with a warning; its S is not reliable. The conductor
 outlines on the port plane, which the port mode must vanish on, are declared by the
 geometry; for your own geometry pass them as
 `qtem_conductor_bbnd="microstrip_edges|ground_edges"`.

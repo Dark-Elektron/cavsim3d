@@ -8,7 +8,7 @@ It MUST be updated whenever core functionality changes or a new core feature
 is added (solver stages, ROM, concatenation, assembly/netlist, import/reuse).
 Helper functions (plotting utilities etc.) do not require updates here.
 Last updated: 2026-12-22 (define_ports(), and a solve that follows a changed
-geometry -- 1c').  What changed: CHANGELOG.md.
+geometry; asm.translate()/rotate() -- 1c').  What changed: CHANGELOG.md.
 =============================================================================
 
 Operation philosophy
@@ -222,6 +222,16 @@ geo_l.define_ports(xmin=True, xmax=True)         # or names: xmin='port_in'
 proj_l.generate_mesh(maxh=0.03)
 res_x = proj_l.fds.solve(config=dict(FOM_CFG, fmin=2.5, fmax=2.9))
 print(f"   ports {proj_l.fds.external_ports}, |S21| = {abs(res_x['S'][-1, 1, 0]):.3f}")
+
+# The glued parts of a chain can be moved from their place or turned; that drops the
+# mesh and is solved again in the same way.
+proj_m = EMProject(name="moved_part", base_dir=str(WORK), overwrite=True)
+proj_m.create_primitive('rectangular_waveguide', name='left', a=0.1, L=0.05, maxh=0.05)
+proj_m.create_primitive('rectangular_waveguide', name='right', a=0.1, L=0.05, maxh=0.05)
+proj_m.geometry.translate('right', (0.01, 0, 0))     # an offset joint; rotate() likewise
+proj_m.generate_mesh(maxh=0.03)
+res_m = proj_m.fds.solve(config=dict(FOM_CFG, per_domain=False))
+print(f"   offset joint: |S11| = {abs(res_m['S'][-1, 0, 0]):.3f}")
 
 
 # --------------------------------------------------------------------------- #

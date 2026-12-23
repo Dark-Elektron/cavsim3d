@@ -66,6 +66,17 @@ proj.import_geometry("taper.step", name="taper", unit="mm", flip=True)
 `flip=True` works for glued parts only. A coupled (repeated or imported) part must be
 solved in the orientation it is used.
 
+## Move or turn a part
+
+```python
+asm = proj.geometry
+asm.translate("taper", (0.002, 0, 0))     # metres, from its place in the chain
+asm.rotate("taper", (0, 0, 90))           # degrees about x, y and z, around its middle
+proj.generate_mesh(maxh=0.005)
+```
+
+The parts that follow it move along. Both work for glued parts only, and calls add up.
+
 ## Check the layout before solving
 
 ```python

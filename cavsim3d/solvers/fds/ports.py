@@ -6,6 +6,7 @@ if TYPE_CHECKING:
     from typing import Dict, List, Optional, Tuple
 import re
 import numpy as np
+from ngsolve import CoefficientFunction
 from cavsim3d.core.constants import c0, Z0
 from cavsim3d.solvers.base import ParameterConverter
 from cavsim3d.solvers.ports import group_port_faces, sorted_logical_ports, logical_port_name
@@ -67,16 +68,16 @@ class PortsMixin:
         return [p for p in names if p in self._ports]
 
     def _identify_internal_ports(self) -> List[str]:
-        """Internal ports: shared by ≥2 domains, or declared internal by geometry.
+        """Internal ports: a domain on each side, or declared internal by geometry.
 
-        Uses mesh-derived port↔domain adjacency, so it works for arbitrary
-        multiport topologies (not just linear cascades).
+        Uses the faces of the mesh, so it works for arbitrary multiport
+        topologies (not just linear cascades).  A port at the end of the model
+        that touches several domains lying side by side stays external.
         """
-        adj = getattr(self, '_port_domain_adjacency', {}) or {}
         declared = set(self._geometry_internal_ports())
         internal = [
             p for p in self._ports
-            if len(adj.get(p, set())) >= 2 or p in declared
+            if p in self._ports_between_domains or p in declared
         ]
         return internal
 
@@ -98,29 +99,25 @@ class PortsMixin:
             return {m: d for d, mats in dm.items() for m in mats}
         return {}
 
-    def _compute_port_media_eps(self, key: str = 'eps_r') -> Dict[str, float]:
-        """Relative permittivity of the medium filling each port.
-
-        For every port boundary, finds the adjacent volume material (via the
-        netgen face descriptors) and queries the geometry for its ``eps_r``,
-        so a dielectric-filled coupler gets the correct medium wave impedance.
-        Defaults to vacuum (1.0) when material data is unavailable.
-        """
-        eps: Dict[str, float] = {}
+    def _port_face_media(self, key: str = 'eps_r') -> Dict[int, float]:
+        """``eps_r`` (or another property) of the medium at each port face, by the
+        number of the face in ``mesh.GetBoundaries()``: faces of the same name may
+        touch different materials."""
+        media: Dict[int, float] = {}
         if self._mesh is None:
-            return eps
+            return media
         get_material = getattr(self.geometry, 'get_material', None)
         if get_material is None:
-            return eps
+            return media
         try:
             ng = self._mesh.ngmesh
             boundaries = list(self._mesh.GetBoundaries())
             materials = list(self._mesh.GetMaterials())
             nfd = ng.GetNFaceDescriptors()
         except Exception:
-            return eps
+            return media
 
-        def eps_of(vol_idx: int) -> Optional[float]:
+        def value_of(vol_idx: int) -> Optional[float]:
             if vol_idx < 1 or vol_idx > len(materials):
                 return None
             try:
@@ -130,18 +127,37 @@ class PortsMixin:
 
         for fdi in range(1, nfd + 1):
             fd = ng.FaceDescriptor(fdi)
-            bc_idx = fd.bc - 1
-            if bc_idx < 0 or bc_idx >= len(boundaries):
-                continue
-            name = boundaries[bc_idx]
-            if not is_port_name(name):
+            face = fd.bc - 1
+            if face < 0 or face >= len(boundaries) or not is_port_name(boundaries[face]):
                 continue
             # An external port has one adjacent volume (the other side is 0);
-            # an internal one has two -- take the larger permittivity.
+            # an internal one has two -- take the larger value.
             for vol_idx in (fd.domin, fd.domout):
-                er = eps_of(vol_idx)
-                if er is not None:
-                    eps[name] = max(eps.get(name, 1.0), er) if name in eps else er
+                value = value_of(vol_idx)
+                if value is not None:
+                    media[face] = max(media.get(face, value), value)
+        return media
+
+    def _mixed_ports(self) -> set:
+        """The ports that hold materials of different permittivity."""
+        names = list(self._mesh.GetBoundaries()) if self._mesh is not None else []
+        eps: Dict[str, set] = {}
+        for face, value in self._port_face_media().items():
+            eps.setdefault(logical_port_name(names[face]), set()).add(round(value, 9))
+        return {port for port, values in eps.items() if len(values) > 1}
+
+    def _compute_port_media_eps(self, key: str = 'eps_r') -> Dict[str, float]:
+        """Relative permittivity of the medium filling each port, by face name.
+
+        The volume material next to the port gives it, so a dielectric-filled
+        coupler gets the correct medium wave impedance.  Where faces of one name
+        touch several materials it is the largest value (see
+        :meth:`_build_qtem_solve_kwargs` for such ports).
+        """
+        eps: Dict[str, float] = {}
+        names = list(self._mesh.GetBoundaries()) if self._mesh is not None else []
+        for face, value in self._port_face_media(key).items():
+            eps[names[face]] = max(eps.get(names[face], value), value)
         return eps
 
     def _has_qtem_ports(self) -> bool:
@@ -159,7 +175,9 @@ class PortsMixin:
         A logical port is treated as quasi-TEM when the user lists it in the
         ``qtem_ports`` solve option OR when its faces span more than one
         permittivity (an inhomogeneous cross-section such as microstrip
-        substrate + air).  For each such port this builds:
+        substrate + air).  If its faces share one name, that needs the conductor
+        edges to be known; without them the port is solved as filled with the
+        largest permittivity, with a warning.  For each such port this builds:
 
         - ``port_eps_bnd``: a boundary ``CoefficientFunction`` giving each
           subface's ``eps_r`` (from the adjacent volume material),
@@ -172,7 +190,9 @@ class PortsMixin:
         """
         if self.mesh is None:
             return {}
-        face_eps = self._compute_port_media_eps()   # {face_name: eps_r}
+        face_eps = self._port_face_media()          # {face number: eps_r}
+        names = list(self.mesh.GetBoundaries())
+        mixed = self._mixed_ports()
         region_map = getattr(self, '_port_face_region', {}) or {}
 
         requested = set(getattr(self, '_qtem_ports', None) or [])
@@ -192,14 +212,29 @@ class PortsMixin:
 
         for lp, region in region_map.items():
             faces = region.split('|')
-            eps_here = {f: float(face_eps.get(f, 1.0)) for f in faces}
-            inhomogeneous = len(set(round(v, 9) for v in eps_here.values())) > 1
+            eps_here = {i: eps for i, eps in face_eps.items() if names[i] in faces}
+            inhomogeneous = lp in mixed
             if lp not in requested and not inhomogeneous:
                 continue
-            qtem_ports.append(lp)
-            port_eps_bnd[lp] = self.mesh.BoundaryCF(eps_here, default=1.0)
-            port_eps_max[lp] = max(list(eps_here.values()) + [1.0])
             bbnd = cond_cfg.get(lp, cond_default)
+            if lp not in requested and len(faces) == 1 and not bbnd:
+                # A port between two domains needs enough modes instead: joining checks it
+                if lp not in (getattr(self, '_internal_ports', None) or []):
+                    pr.warning(
+                        f"{lp} is filled with several materials: its modes are computed as "
+                        f"if the largest permittivity filled it",
+                        context=self._subject(),
+                        items=[('eps_r', sorted(set(eps_here.values())))],
+                        note="The port then reflects waves that should leave the model, so S "
+                             "is not reliable.",
+                        hint="End the model where the cross-section holds one material. For a "
+                             "microstrip or stripline, name the edges of its conductors in "
+                             "`solve(qtem_conductor_bbnd=...)`.")
+                continue
+            qtem_ports.append(lp)
+            port_eps_bnd[lp] = CoefficientFunction(
+                [eps_here.get(i, 1.0) for i in range(len(names))])
+            port_eps_max[lp] = max(list(eps_here.values()) + [1.0])
             if bbnd:
                 port_conductor_bbnd[lp] = bbnd
             vpath = vpath_cfg.get(lp)
@@ -232,12 +267,13 @@ class PortsMixin:
 
         Reads the netgen face descriptors (``domin``/``domout`` give the
         volume domains on either side of every surface) and maps the adjacent
-        volume materials to their domains.  A port touching ≥2 domains is an
-        internal/interface port; one touching a single domain is external.
+        volume materials to their domains.  The ports with a face between two
+        domains are kept in ``_ports_between_domains``.
         """
         from collections import defaultdict
 
         adj: Dict[str, set] = defaultdict(set)
+        self._ports_between_domains = set()
         if self._mesh is None:
             return {}
         try:
@@ -267,10 +303,10 @@ class PortsMixin:
             if not is_port_name(name):
                 continue
             lp = logical_port_name(name)  # collapse composite subfaces
-            for vol_idx in (fd.domin, fd.domout):
-                d = domain_of(vol_idx)
-                if d is not None:
-                    adj[lp].add(d)
+            sides = {domain_of(v) for v in (fd.domin, fd.domout)} - {None}
+            adj[lp] |= sides
+            if len(sides) == 2:
+                self._ports_between_domains.add(lp)
 
         return dict(adj)
 
