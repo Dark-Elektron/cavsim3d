@@ -67,7 +67,7 @@ def _save_beam_files(path: Path, tag: str, beam: Optional[Dict], solver, domain:
     z_tilde/, s_csc/, snapshots_beam/ and matrices/beam_<section>.h5."""
     files = [_beam.tilde_file(path, 'Z', tag),
              _beam.tilde_file(path, 'CSC', tag),
-             path / "snapshots_beam" / f"snapshots_beam_{tag}.h5",
+             _beam.snapshot_file(path, tag),
              path / "matrices" / f"beam_{tag}.h5"]
     _beam.remove_legacy_csc(path, tag)
     if not beam:
@@ -88,6 +88,8 @@ def _save_beam_files(path: Path, tag: str, beam: Optional[Dict], solver, domain:
             H5Serializer.save_dataset(f, "frequencies", beam['frequencies'])
             H5Serializer.save_dataset(f, "field_snapshots", raw['snapshots'])
             f.attrs["fingerprint"] = str(beam.get('fingerprint', ''))
+    elif raw is not None:
+        files[2].unlink(missing_ok=True)        # of an earlier solve: this one kept none
     system = getattr(solver, '_beam_systems', {}).get(domain) if solver is not None else None
     if system is not None:
         _beam.save_beam_data(files[3], system)
@@ -295,11 +297,12 @@ class FOMResult(PlotMixin, BeamResultMixin, PipelineObject):
             raise RuntimeError("The beam field was not kept (no project to read it from).")
         sub = "fom" if self.domain == 'global' else "foms"
         tag = _safe_filename(self.domain) if self.domain else "global"
-        path = Path(root) / "fds" / sub / "snapshots_beam" / f"snapshots_beam_{tag}.h5"
+        path = _beam.snapshot_file(Path(root) / "fds" / sub, tag)
         if not path.exists():
+            kind = f"per_domain={self.domain != 'global'}, " if fds.is_compound else ""
             raise RuntimeError(pr.error_text(
                 "The field of the beam was not stored", context=self._subject(),
-                hint=f"Solve again: `{typed_of(fds)}.solve(..., store_snapshots=True)`."))
+                hint=f"Solve again: `{typed_of(fds)}.solve(..., {kind}store_snapshots=True)`."))
         with h5py.File(path, "r") as f:
             return H5Serializer.load_dataset(f["field_snapshots"])
 
@@ -342,7 +345,10 @@ class FOMResult(PlotMixin, BeamResultMixin, PipelineObject):
         # Clear children if rerunning
         if (config and config.get('rerun')) or kwargs.get('rerun'):
             self.clear_rom()
-            
+
+        # what this is a result of: the whole model, or the domains
+        if 'per_domain' not in (config or {}):
+            kwargs.setdefault('per_domain', self.domain != 'global')
         return self._solver_ref.solve(fmin=fmin, fmax=fmax, nsamples=nsamples, 
                                      config=config, **kwargs)
 
@@ -426,6 +432,15 @@ class FOMResult(PlotMixin, BeamResultMixin, PipelineObject):
                 "Cannot reduce: no solver reference available. "
                 "Ensure this FOMResult was created by FrequencyDomainSolver."
             )
+        if self.domain == 'global' and getattr(self._solver_ref, 'is_compound', False):
+            typed = typed_of(self._solver_ref)
+            raise ValueError(pr.error_text(
+                "The whole model is not reduced as one: its domains are, one by one",
+                context=self._subject(),
+                note=(f"Run `{typed}.solve(..., per_domain=True)` first: the domains were not "
+                      f"solved yet." if not self._solver_ref._holds(per_domain=True) else ''),
+                hint=f"`{typed}.foms.reduce(tol=1e-6).concatenate()` reduces them and joins "
+                     f"the reduced models."))
 
         mor = ModelOrderReduction(self._solver_ref)
         mor.reduce(tol=tol, max_rank=max_rank)

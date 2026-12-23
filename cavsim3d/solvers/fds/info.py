@@ -291,4 +291,9 @@ class InfoMixin:
                                f"without a solve.")
 
     def _no_results(self, what: str = "No results yet") -> Exception:
-        return self._need(what, SOLVE.format(fds=self._typed()), error=ValueError)
+        """Why the whole model has no such result, and the call that makes it."""
+        if self._Z_matrix is None:
+            return self._no_fom(error=ValueError, what=what)
+        whole = 'per_domain=False, ' if self.is_compound else ''
+        return self._need(what, f"{self._typed()}.solve(..., {whole}compute_s_params=True)",
+                          error=ValueError)

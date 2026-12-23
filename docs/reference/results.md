@@ -23,7 +23,7 @@ the result objects, the parameter labels and the units.
 ports. Port modes are ordered port by port, and by mode within a port.
 
 `proj.fds.solve()` on a model of several parts solved per part returns per-domain results
-instead of `S` and `Z` (`Z_per_domain`, `S_per_domain`, `domain_port_map`); for a coupled
+(`Z_per_domain`, `S_per_domain`, `domain_port_map`), with `None` for `S` and `Z`; for a coupled
 (netlist) chain it returns `{'netlist_sections': [...]}`. The joined result comes from
 `concat.solve()`.
 
@@ -96,13 +96,16 @@ $z_b$ does not depend on it.
 
 | Object | Holds | Created by |
 |---|---|---|
-| `proj.fds.fom` | full-order result of a single part (or of a whole mesh) | `proj.fds.solve()` |
+| `proj.fds.fom` | full-order result of a single part, or of several solved in one piece | `proj.fds.solve()`; several parts: `proj.fds.solve(per_domain=False)` |
 | `proj.fds.foms` | one full-order result per part or domain | `proj.fds.solve()` on several parts |
 | `proj.fds.fom.rom` | reduced model | `fom.reduce(tol)` |
 | `proj.fds.foms.roms` | one reduced model per part | `foms.reduce(tol)` |
 | `proj.fds.foms.roms.concat` | joined model | `roms.concatenate()` |
 | `proj.fds.foms.concat` | joined model at the full-order frequencies (glued parts; with a beam, also repeated or imported parts) | `foms.concatenate()` |
 | `concat.rom` | reduced joined model | `concat.reduce(tol)` |
+
+A project of several glued parts holds `fom` and `foms` side by side when both were solved for
+the same request.
 
 Each has `frequencies` (Hz), `S_dict`, `Z_dict`, `plot_s()`, `plot_z()`, `compare_s()`,
 `compare_z()`. After reopening a project, each is loaded from disk on first access.

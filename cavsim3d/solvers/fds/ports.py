@@ -10,6 +10,7 @@ from ngsolve import CoefficientFunction
 from cavsim3d.core.constants import c0, Z0
 from cavsim3d.solvers.base import ParameterConverter
 from cavsim3d.solvers.ports import group_port_faces, sorted_logical_ports, logical_port_name
+from cavsim3d.utils.io_utils import as_saved
 from cavsim3d.utils.names import is_port_name, region_pattern
 import cavsim3d.utils.printing as pr
 
@@ -159,6 +160,43 @@ class PortsMixin:
         for face, value in self._port_face_media(key).items():
             eps[names[face]] = max(eps.get(names[face], value), value)
         return eps
+
+    #: The port settings of solve(), each with the attribute that holds the value the
+    #: results were solved with (None: the default).
+    PORT_SETTINGS = {'mode_source': 'port_mode_source',
+                     'mode_source_internal': 'port_mode_source_internal',
+                     'impedance_reference': 'impedance_reference',
+                     'qtem_ports': '_qtem_ports',
+                     'qtem_conductor_bbnd': '_qtem_conductor_bbnd',
+                     'qtem_voltage_path': '_qtem_voltage_path'}
+
+    def _port_setting_diffs(self, settings: Dict) -> List[str]:
+        """How the port settings of a request (None: not named) differ from those the
+        stored results were solved with.  A project of an older version does not record
+        them all: there the request is taken at its word, as far as the port modes agree."""
+        recorded = self._loaded_config or settings
+        diffs = []
+        for option, asked in settings.items():
+            held = getattr(self, self.PORT_SETTINGS[option])
+            if asked is None or as_saved(asked) == as_saved(held):
+                continue
+            if option in recorded or (option.startswith('qtem') and not self._has_qtem_ports()):
+                diffs.append(f"{option}: {held} -> {asked}")
+            elif option == 'impedance_reference':
+                self.impedance_reference = asked
+        return diffs
+
+    def _take_port_settings(self, settings: Dict) -> None:
+        """Take the port settings of a request for the solve that follows.  What it does
+        not name stays as it was; only the reference impedance is the default then."""
+        settings = dict(settings, impedance_reference=settings['impedance_reference'] or 'line')
+        changed = {option for option, value in settings.items() if value is not None
+                   and as_saved(value) != as_saved(getattr(self, self.PORT_SETTINGS[option]))}
+        for option in changed:
+            setattr(self, self.PORT_SETTINGS[option], settings[option])
+        if changed - {'impedance_reference'}:
+            self.port_solver = self._new_port_solver()       # other port modes
+            self.port_modes = self.port_basis = None
 
     def _has_qtem_ports(self) -> bool:
         """True if any solved port mode is quasi-TEM (frequency-dependent)."""

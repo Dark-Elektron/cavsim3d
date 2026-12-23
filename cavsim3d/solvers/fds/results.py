@@ -77,13 +77,15 @@ class ResultsMixin:
             'internal_ports': self._internal_ports,
         }
 
-        # Global results
-        if global_method is not None:
-            results['Z'] = self._Z_matrix
-            results['S'] = self._S_matrix if compute_s_params else None
-            results['Z_dict'] = self.Z_dict
-            results['S_dict'] = self.S_dict if compute_s_params else None
-            results['ports'] = self.ports  # External ports for compounds
+        # Global results (None in the results of the domains, whatever else is stored)
+        whole = not per_domain
+        if whole or global_method is not None:
+            results['Z'] = self._Z_matrix if whole else None
+            results['S'] = self._S_matrix if whole and compute_s_params else None
+            results['Z_dict'] = self.Z_dict if whole else None
+            results['S_dict'] = self.S_dict if whole and compute_s_params else None
+            # External ports for compounds
+            results['ports'] = self.ports if whole else self.all_ports
 
         # Per-domain results
         if per_domain:
@@ -94,7 +96,7 @@ class ResultsMixin:
         # Beam: generalised matrices (with labels) per system
         if self._beam_tilde:
             from cavsim3d.solvers import beam as bm
-            if 'global' in self._beam_tilde and global_method is not None:
+            if 'global' in self._beam_tilde and whole:
                 results.update(bm.results_entries(self._beam_tilde['global']))
             if per_domain:
                 results['Z_tilde_per_domain'] = {

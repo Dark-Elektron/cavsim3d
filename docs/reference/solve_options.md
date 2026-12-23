@@ -8,6 +8,14 @@ proj.fds.solve(fmin=1.0, fmax=3.0, nsamples=30, order=2, nportmodes=[2, 1])
 proj.fds.solve(config=dict(fmin=1.0, fmax=3.0, nsamples=30, order=2))
 ```
 
+With results in the project, an option that is left out is not compared with theirs
+([How to control recomputation](../how-to/rerun_and_resume.md)). Only `nsamples` is, and every
+option in a chain of repeated or imported parts: there, leaving one out stands for its default.
+
+If a call solves again, what it leaves out is the default, except for `order`, `nedelec`,
+`mode_source` and `mode_source_internal`, which stay as they were, and `nportmodes` and the
+`qtem_...` options, which stay until the next mesh.
+
 A name that is not an option raises `TypeError` and suggests the closest one
 (`n_port_modes=2` → "did you mean 'nportmodes'?"). The reduced and joined models accept a
 config written for the full-order solve: its full-order options have no effect there.
@@ -20,7 +28,7 @@ config written for the full-order solve: its full-order options have no effect t
 |---|---|---|---|
 | `fmin`, `fmax` | float | required | band, in GHz; finite, `0 < fmin <= fmax` |
 | `nsamples` | int | 100 | number of equally spaced frequencies, `fmin` and `fmax` included (a whole number >= 1) |
-| `rerun` | None, bool | `None` | `None`: reuse stored results for the same request, recompute when it changed. `True`: always recompute (also ignores an interrupted sweep's samples). `False`: keep stored results whatever the request |
+| `rerun` | None, bool | `None` | `None`: reuse stored results for the same request, recompute when it changed. `True`: always recompute, and drop every stored full-order result and an interrupted sweep's samples. `False`: keep stored results whatever the request |
 | `verbose` | None, bool | `None` | `True`: more detail in the output of this solve, such as a line per sample. `None`: as set with `cavsim3d.set_verbose()` ([What the code prints](../how-to/output.md)) |
 
 ### Discretisation
@@ -56,10 +64,10 @@ their columns ([How to compute the beam impedance](../how-to/beam_impedance.md))
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `per_domain` | bool | `True` | solve each part / domain on its own (the input of `foms.reduce()`); `False`: solve the whole mesh as one system. Ignored for a single part |
+| `per_domain` | bool | `True` | solve each part / domain on its own (the input of `foms.reduce()`); `False`: solve the whole mesh as one system. The results of both are kept for the same request. Ignored for a single part |
 | `global_method` | `"coupled"`, None | `"coupled"` | `"coupled"` with `per_domain=False` solves the whole mesh; `None` keeps only per-domain results |
-| `store_snapshots` | bool | `True` | keep the field solutions; needed by `reduce()` and field plots |
-| `compute_s_params` | bool | `True` | compute S from Z |
+| `store_snapshots` | bool | `True` | keep the field solutions; needed by `reduce()` and field plots. `True` in the call: solve again if the stored results lack them |
+| `compute_s_params` | bool | `True` | compute S from Z. `True` in the call: solve again if the stored results lack S |
 
 ## Reduced and joined models: `rom.solve()`, `roms.solve()`, `concat.solve()`
 

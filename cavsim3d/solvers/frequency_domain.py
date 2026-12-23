@@ -157,7 +157,8 @@ class FrequencyDomainSolver(
         self._mesh_record: Optional[List[dict]] = None
         self._mesh_files: Optional[List[str]] = None
         self._seen: tuple = (None, None)
-        self._stale_on_disk = False      # the saved results are of another geometry
+        # the saved results that the next save() removes: 'fom' and/or 'foms'
+        self._stale_on_disk: set = set()
 
         # Port modes (shared across domains).  mode_source: 'analytic' (closed
         # form for rectangular / circular / coaxial cross-sections) or
@@ -165,6 +166,10 @@ class FrequencyDomainSolver(
         # internal ports separately.  Set through solve(mode_source=...).
         self.port_mode_source: str = 'analytic'
         self.port_mode_source_internal: str = 'analytic'
+        # Reference impedance of the TEM ports in the results held: 'line' or 'wave'
+        self.impedance_reference: str = 'line'
+        # Quasi-TEM ports as solve() was told about them (None: from the geometry)
+        self._qtem_ports = self._qtem_conductor_bbnd = self._qtem_voltage_path = None
         self.port_solver: Optional[PortEigenmodeSolver] = None
         self.port_modes: Dict[str, Dict[int, CoefficientFunction]] = None
         self.port_basis: Dict[str, Dict[int, np.ndarray]] = None
@@ -191,6 +196,8 @@ class FrequencyDomainSolver(
 
         # Track which method was used for current results
         self._current_global_method: Optional[str] = None
+        # ... and by which convention their Z and S refer to the ports (fds/ports.py)
+        self._z_reference: int = self.Z_REFERENCE_VERSION
 
         # Assembly state flags
         self._global_matrices_assembled: bool = False
@@ -304,7 +311,8 @@ class FrequencyDomainSolver(
             self._reset_discretisation()
 
     def _reset_discretisation(self) -> None:
-        """Drop FE spaces, system matrices and port modes (mesh/order changed)."""
+        """Drop FE spaces, system matrices and port modes (mesh/order changed), and what
+        was asked of the ports of that mesh."""
         self._fes = {}
         self.M, self.K, self.B = {}, {}, {}
         self.C, self.D = {}, {}
@@ -321,6 +329,7 @@ class FrequencyDomainSolver(
         self.port_basis = None
         self._n_modes_per_port = None
         self._nportmodes_spec = None
+        self._qtem_ports = self._qtem_conductor_bbnd = self._qtem_voltage_path = None
         self._eigenvalues_cache = {}
         self._eigenvectors_cache = {}
 
@@ -455,18 +464,18 @@ class FrequencyDomainSolver(
             self._fom_cache = build_fom_result(self, domain='global')
         return self._fom_cache
 
-    def _no_fom(self) -> Exception:
+    def _no_fom(self, error=RuntimeError, what: str = "No full-order results yet") -> Exception:
         """Why there is no result for the whole model, and the call that makes it."""
         typed = self._typed()
         if self._Z_per_domain or self._foms_cache is not None or self._netlist_foms is not None:
             parts = 'parts' if self._netlist_foms is not None else 'domains'
             whole = ('' if self._netlist_foms is not None else
                      f"; `{typed}.solve(..., per_domain=False)` solves the whole model as one")
-            return RuntimeError(pr.error_text(
+            return error(pr.error_text(
                 f"The {parts} were solved one by one: there is no result for the whole model",
                 context=self._subject(),
                 hint=f"`{typed}.foms` holds the results of each{whole}."))
-        return self._need("No full-order results yet", SOLVE.format(fds=typed))
+        return self._need(what, SOLVE.format(fds=typed), error=error)
 
     @property
     def foms(self):
@@ -548,12 +557,7 @@ class FrequencyDomainSolver(
             raise self._need("The geometry changed and has no new mesh yet",
                              f"{'proj' if self._project_path else 'geometry'}"
                              ".generate_mesh(maxh=...)")
-        if self._fom_cache:
-            self._fom_cache.clear_rom()
-        if self._foms_cache:
-            self._foms_cache.clear_roms()
-        self._clear_results()
-        self._stale_on_disk = True
+        self._discard_results()
         self.mesh = geo.mesh
         if self._project_ref is not None:
             self._project_ref._mesh = geo.mesh       # saved with the new results
@@ -572,10 +576,12 @@ class FrequencyDomainSolver(
         if new_kind:
             self.nedelec = nedelec
         if self.mesh is not None:
-            # The requested mode counts survive an order change.
-            spec, n_modes = self._nportmodes_spec, self._n_modes_per_port
+            # What was asked of the ports survives an order change.
+            asked = (self._nportmodes_spec, self._n_modes_per_port,
+                     self._qtem_ports, self._qtem_conductor_bbnd, self._qtem_voltage_path)
             self._reset_discretisation()
-            self._nportmodes_spec, self._n_modes_per_port = spec, n_modes
+            (self._nportmodes_spec, self._n_modes_per_port,
+             self._qtem_ports, self._qtem_conductor_bbnd, self._qtem_voltage_path) = asked
             self._reconstruct_fes()
             self.port_solver = self._new_port_solver()
 
@@ -602,6 +608,11 @@ class FrequencyDomainSolver(
         Each finished frequency sample is written to ``fds/checkpoint/``; an
         interrupted sweep resumes when ``solve()`` is called again with the
         same request (only the missing samples are computed).
+
+        A compound model is solved domain by domain (``per_domain=True``, the
+        default) or as one system (``per_domain=False``).  Both results of the
+        same request are kept side by side: asking for the one that is missing
+        solves for it and leaves the other.
 
         Parameters
         ----------
@@ -652,8 +663,11 @@ class FrequencyDomainSolver(
         nportmodes = cfg.get('nportmodes')
         store_snapshots = cfg.get('store_snapshots', True)
         compute_s_params = cfg.get('compute_s_params', True)
-        per_domain = cfg.get('per_domain', True)
         global_method = cfg.get('global_method', 'coupled')
+        # The domains one by one, or the whole model (None: see _asked_per_domain)
+        per_domain_option = cfg.get('per_domain')
+        if per_domain_option is None and global_method is None:
+            per_domain_option = True
         solver_type = cfg.get('solver_type', 'auto')
         iterative_opts = cfg.get('iterative_opts')
         # rerun: None (default) = reuse results for the SAME request and
@@ -663,41 +677,22 @@ class FrequencyDomainSolver(
         # None: as set for the session (cavsim3d.set_verbose)
         verbose = cfg.get('verbose')
 
-        # Quasi-TEM port options (microstrip / inhomogeneous cross-sections).
-        # Consumed by _build_qtem_solve_kwargs during matrix assembly.  Ports
-        # with a non-uniform permittivity cross-section auto-enable qTEM even
-        # if not listed here.
-        # Reference impedance for TEM ports: 'line' (CST's default, and the
-        # only one that reproduces CST's Z-matrix) or 'wave' (the historical
-        # behaviour). TE/TM always use the wave impedance -- they have no
-        # unique voltage/current, and CST reports no line impedance for them.
-        # qTEM ports already use their power-voltage line impedance.
-        self.impedance_reference = cfg.get('impedance_reference', 'line')
-        if self.impedance_reference not in ('line', 'wave'):
+        # Port settings (None: not named; see _take_port_settings).
+        # impedance_reference, for TEM ports: 'line' (CST's default, and the only one that
+        # reproduces CST's Z-matrix) or 'wave' (the historical behaviour). TE/TM always use
+        # the wave impedance -- they have no unique voltage/current, and CST reports no line
+        # impedance for them. qTEM ports already use their power-voltage line impedance.
+        # qtem_*: quasi-TEM ports (microstrip, inhomogeneous cross-sections); ports with a
+        # non-uniform permittivity become quasi-TEM even if not listed
+        # (_build_qtem_solve_kwargs).
+        port_settings = {option: cfg.get(option) for option in self.PORT_SETTINGS}
+        reference = port_settings['impedance_reference']
+        if reference not in (None, 'line', 'wave'):
             raise ValueError(
-                f"impedance_reference must be 'line' or 'wave', "
-                f"got {self.impedance_reference!r}")
-
-        # Port-mode source ('analytic' | 'numeric'); a change re-solves the modes
-        ms = cfg.get('mode_source', self.port_mode_source)
-        msi = cfg.get('mode_source_internal', self.port_mode_source_internal)
-        for val in (ms, msi):
-            if val not in ('analytic', 'numeric'):
+                f"impedance_reference must be 'line' or 'wave', got {reference!r}")
+        for val in (port_settings['mode_source'], port_settings['mode_source_internal']):
+            if val not in (None, 'analytic', 'numeric'):
                 raise ValueError(f"mode_source must be 'analytic' or 'numeric', got {val!r}")
-        port_setting_diffs = []
-        if (ms, msi) != (self.port_mode_source, self.port_mode_source_internal):
-            port_setting_diffs.append(
-                f"mode_source: {(self.port_mode_source, self.port_mode_source_internal)}"
-                f" -> {(ms, msi)}")
-            self.port_mode_source, self.port_mode_source_internal = ms, msi
-            if self._mesh is not None:
-                self.port_solver = self._new_port_solver()
-                self.port_modes = None
-                self.port_basis = None
-
-        self._qtem_ports = cfg.get('qtem_ports')
-        self._qtem_conductor_bbnd = cfg.get('qtem_conductor_bbnd')
-        self._qtem_voltage_path = cfg.get('qtem_voltage_path')
 
         log_path = None
         if self._project_path:
@@ -706,7 +701,9 @@ class FrequencyDomainSolver(
 
         with pr.logged(log_path, verbose):
             # --- Config comparison + rerun policy ---
-            diffs = []
+            # diffs: the stored results are of another request.  missing, beam: they
+            # are of this one, but do not hold all that it asks for.
+            diffs, missing, beam = [], [], []
             geometry_changed = bool(self._geometry_diffs())
             if rerun is not True:
                 if self._loaded_config:
@@ -715,33 +712,44 @@ class FrequencyDomainSolver(
                 elif self._has_valid_results():
                     diffs = self._compare_current_sweep(fmin, fmax, nsamples,
                                                         order, nportmodes, nedelec)
-                diffs += port_setting_diffs
-                diffs += self._beam_diffs()
+                diffs += self._port_setting_diffs(port_settings)
+            anew = rerun is True or (rerun is None and bool(diffs))
+            per_domain = self._asked_per_domain(per_domain_option, anew)
+            if rerun is not True:
+                missing = self._missing_results(per_domain, cfg)
+                beam = self._beam_diffs(per_domain, fields=bool(cfg.get('store_snapshots')))
+            differs = diffs + missing + beam
 
-            if rerun is False or (rerun is None and not diffs):
+            if rerun is False or (rerun is None and not differs):
                 cached = self._cached_results_or_none(
-                    diffs, compute_s_params, per_domain, global_method)
+                    differs, compute_s_params, per_domain, global_method)
                 if cached is not None:
                     return cached
-            if (rerun is None and diffs and set(diffs) <= set(self.BEAM_DIFFS)
-                    and self._has_valid_results()):
+            if beam and not (diffs or missing):
                 # Only the beam is new: keep the port results, add its columns
-                if self._port_snapshots_available():
+                if self._port_snapshots_available(self._systems(per_domain)):
                     with live.progress('Frequency domain', self._subject()) as run:
                         results = self._solve_beam_only(
-                            store_snapshots, solver_type,
+                            per_domain, store_snapshots, solver_type,
                             self._merge_iterative_opts(iterative_opts), compute_s_params)
                         run.summary(sweep_text(self.frequencies),
                                     "the beam only, the port results are kept")
                     return results
                 pr.info("the port solutions were not stored (`store_snapshots=False`): the beam "
                         "needs them, so everything is solved again")
-            recompute = rerun is True or bool(diffs)
+            # Results of the other kind stay beside the new ones: they answer the same
+            # request, with the port modes and the references of the new solve.
+            other = self._holds(not per_domain)
+            keep = (other and not anew and bool(self.port_modes)
+                    and self._z_reference == self.Z_REFERENCE_VERSION)
             stored = (self._has_valid_results()
                       or (self._loaded_config or {}).get('fmin') is not None)
-            if rerun is None and diffs and stored:
+            only_new = keep and not self._holds(per_domain)       # nothing is solved again
+            if rerun is None and differs and stored and not only_new:
                 pr.notice("The request differs from the stored results: solving again",
-                          context=self._subject(), items=self._diff_items(diffs),
+                          context=self._subject(), items=self._diff_items(differs),
+                          note="" if keep or not other else "This drops the stored results "
+                          f"of the {'whole model' if per_domain else 'domains'}.",
                           hint="`rerun=False` keeps the stored results.")
 
             with live.progress('Frequency domain', self._subject()) as run:
@@ -749,14 +757,11 @@ class FrequencyDomainSolver(
                 if geometry_changed:
                     self._take_geometry_mesh()
                 self._sync_and_validate_mesh()
+                per_domain = self._asked_per_domain(per_domain_option, anew)  # of this mesh
+                replaced = per_domain if keep else None        # as _clear_results() takes it
 
-                if recompute:
-                    # Explicitly clear ROM/Concat children of existing FOM caches
-                    if self._fom_cache:
-                        self._fom_cache.clear_rom()
-                    if self._foms_cache:
-                        self._foms_cache.clear_roms()
-                    self._clear_results()
+                if rerun is True or differs:
+                    self._discard_results(replaced)
                 if rerun is True:
                     # a forced recompute also ignores samples of an interrupted sweep
                     from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
@@ -764,14 +769,15 @@ class FrequencyDomainSolver(
 
                 self._apply_order_change(order, nedelec)
 
-                self.frequencies = np.linspace(fmin, fmax, nsamples) * 1e9
+                if not keep:
+                    self.frequencies = np.linspace(fmin, fmax, nsamples) * 1e9
+                    self._take_port_settings(port_settings)
 
                 # Merge iterative options with defaults
                 iter_opts = self._merge_iterative_opts(iterative_opts)
 
                 # Normalize options for single-domain structures
                 if not self.is_compound:
-                    per_domain = False
                     global_method = 'coupled'
 
                 # Only the coupled global solve exists (or None for per-domain only)
@@ -791,33 +797,35 @@ class FrequencyDomainSolver(
                 self._ensure_matrices_assembled(per_domain, global_method, nportmodes=nportmodes)
 
                 # Clear previous results
-                self._clear_results()
+                self._clear_results(replaced)
 
-                # Solve per-domain if requested
-                if per_domain:
-                    self._solve_per_domain(store_snapshots,
-                                           solver_type=solver_type,
-                                           iter_opts=iter_opts)
-                else:
-                    self._solve_global_coupled(store_snapshots,
+                try:
+                    # Solve per-domain if requested
+                    if per_domain:
+                        self._solve_per_domain(store_snapshots,
                                                solver_type=solver_type,
                                                iter_opts=iter_opts)
-                    self._current_global_method = 'coupled'
+                    else:
+                        self._solve_global_coupled(store_snapshots,
+                                                   solver_type=solver_type,
+                                                   iter_opts=iter_opts)
+                        self._current_global_method = 'coupled'
 
-                # Compute S-parameters from Z
-                if compute_s_params:
-                    if global_method is not None:
-                        self._compute_s_from_z()
-                    if per_domain:
+                    # Compute S-parameters from Z
+                    if compute_s_params and per_domain:
                         self._compute_per_domain_s_from_z()
-                if self._current_global_method == 'coupled':
-                    # Keep the coupled caches identical to the reported result
-                    # (_compute_s_from_z rescales TEM ports to the line reference).
-                    self._Z_global_coupled = self._Z_matrix
-                    self._S_global_coupled = self._S_matrix
-                if self._beam_raw:
-                    self._compute_beam_tilde(compute_s_params)
-                    self._beam_fingerprint = self.beam_setup.fingerprint()
+                    elif compute_s_params:
+                        self._compute_s_from_z()
+                    if self._current_global_method == 'coupled':
+                        # Keep the coupled caches identical to the reported result
+                        # (_compute_s_from_z rescales TEM ports to the line reference).
+                        self._Z_global_coupled = self._Z_matrix
+                        self._S_global_coupled = self._S_matrix
+                    if self.beam_setup is not None:
+                        self._compute_beam_tilde(per_domain, compute_s_params)
+                except BaseException:
+                    self._clear_results(replaced)   # a part of the results is no result
+                    raise
 
                 self._invalidate_cache()
 
@@ -843,18 +851,21 @@ class FrequencyDomainSolver(
                     from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
                     clear_checkpoints(self._checkpoint_root())
 
-                run.summary(*self._solve_summary())
+                run.summary(*self._solve_summary(per_domain))
                 return self._build_results_dict(compute_s_params, per_domain, global_method)
 
-    def _solve_summary(self) -> List[str]:
-        """What the line of a finished solve says."""
+    def _solve_summary(self, per_domain: bool) -> List[str]:
+        """What the line of a finished solve says, of the domains or of the whole model."""
         size = (sum(self._fes[d].ndof for d in self._Z_per_domain if d in self._fes)
-                if self._Z_per_domain else getattr(self._fes_global, 'ndof', 0))
+                if per_domain else getattr(self._fes_global, 'ndof', 0))
         return [sweep_text(self.frequencies),
-                plural(len(self._Z_per_domain), "domain") if self._Z_per_domain else "",
-                modes_text(self._n_port_modes()),
+                plural(len(self._Z_per_domain), "domain") if per_domain else "",
+                modes_text(self._n_port_modes() if per_domain
+                           else self._n_port_modes_of('global')),
                 f"{size:,} unknowns" if size else "",
-                "with the beam" if self._beam_tilde else ""]
+                "with the beam" if self.beam_setup is not None else "",
+                "" if not self._holds(not per_domain) else
+                f"the results of the {'whole model' if per_domain else 'domains'} are kept"]
 
     # ====Eigenmode ====
     DEFAULT_MIN_EIGENVALUE = MIN_EIGENVALUE  # omega^2 of 1 MHz: below is static

@@ -601,18 +601,18 @@ class NetlistMixin:
             fds._project_ref = None
             fds.beam_setup = beam
             fds._checkpoint_dir = Path(project_root) / "fds" / "checkpoint" / "sections" / base
+            if not fds._holds(per_domain=False):
+                raise ValueError(f"Imported part '{base}' ({src}) is a multi-solid project: "
+                                 "import its solids one by one.")
             with live.progress('Frequency domain', base) as run:
-                fds._solve_beam_only(cfg.get('store_snapshots', True),
+                fds._solve_beam_only(False, cfg.get('store_snapshots', True),
                                      cfg.get('solver_type', 'auto'),
                                      fds._merge_iterative_opts(cfg.get('iterative_opts')),
                                      True, persist=False)
                 run.summary(sweep_text(fds.frequencies), "the beam only")
-            if len(fds._beam_tilde) != 1:
-                raise ValueError(f"Imported part '{base}' ({src}) is a multi-solid project: "
-                                 "import its solids one by one.")
-            key, tilde = next(iter(fds._beam_tilde.items()))
             npz.remove_section_beam_files(project_root, base)
-            _save_beam_files(Path(project_root) / "fds" / "foms", base, tilde, fds, key)
+            _save_beam_files(Path(project_root) / "fds" / "foms", base,
+                             fds._beam_tilde['global'], fds, 'global')
         finally:
             npz.remove_scratch(work)
 

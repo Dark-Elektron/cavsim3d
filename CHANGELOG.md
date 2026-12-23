@@ -173,6 +173,9 @@ No version has been released yet. The entries compare with the code published on
   says how large they are; only a difference of up to 1 µm is closed, as rounding.
   `after="a"` puts a part end to end with another, and `after=("a", 0.01)` leaves a gap of
   10 mm. A saved project keeps its mesh and results until it is meshed again.
+- A model of several glued parts or domains keeps the results of its domains
+  (`proj.fds.foms`) and of the whole model (`proj.fds.fom`, `per_domain=False`) side by
+  side, if they are for the same request. A different request and `rerun=True` drop both.
 - `solve()` raises `TypeError` for an option it does not know, and suggests the closest
   one (`n_port_modes=2` → "did you mean 'nportmodes'?"). Unknown options used to be
   ignored. `fmin`, `fmax` and `nsamples` are checked: finite, `0 < fmin <= fmax`, and
@@ -264,6 +267,27 @@ No version has been released yet. The entries compare with the code published on
 
 ### Fixed
 
+- `solve(per_domain=True)` after a solve of the whole model, and `per_domain=False` after a
+  solve of its domains, returned the stored results of the other kind, although the errors
+  "No results per domain yet" and "there is no result for the whole model" recommend these
+  calls. They now solve for what is missing.
+- `solve()` also returned the stored results when `store_snapshots=True` asked for field
+  solutions they did not have (as other messages recommend), `compute_s_params=True` for
+  S, or when `impedance_reference`, `qtem_ports`, `qtem_conductor_bbnd` or
+  `qtem_voltage_path` had changed. It now solves again.
+- A `solve()` that left out `qtem_ports`, `qtem_conductor_bbnd` or `qtem_voltage_path` and
+  changed something else, such as `nsamples`, dropped them and gave another line impedance.
+  They now stay until the next mesh, as `nportmodes` does.
+- A reopened project with quasi-TEM ports, solved again up to another `fmax`, used the port
+  modes of the earlier `fmax`: its line impedances and S were wrong.
+- After a solve for another element order was interrupted, `solve()` returned the results of
+  the earlier order. Solving the domains for another band or order left the older results of
+  the whole model in the project, and the reverse: reopening such a project leaves them out
+  and says so.
+- `proj.fds.fom.reduce()` on the whole model of several domains stopped with an unrelated
+  error, or reduced the domains. It now names `proj.fds.foms.reduce()`.
+- The line printed after a solve of the whole model also counted the modes of the ports
+  between its domains, which that solve does not excite.
 - An assembly was built with overlapping parts, without a message, when a part longer than
   half its neighbour was put between two others (`after=`, `before=`), or when
   `align_port=` named the port at the far end of a part. Parts now make room, and building

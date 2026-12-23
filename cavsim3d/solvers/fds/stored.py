@@ -217,29 +217,79 @@ class StoredResultsMixin:
                 items.append(Item(key, change))
         return items
 
+    # ------------------------------------------------------------------
+    # Results of the whole model, of its domains one by one, or both.
+    # Both belong to the same request: the same frequencies and model.
+    # ------------------------------------------------------------------
+
+    def _systems(self, per_domain: bool) -> List[str]:
+        """The systems that one kind of solve covers: the keys of its results."""
+        return list(self.domains) if per_domain else ['global']
+
+    def _holds(self, per_domain: bool) -> bool:
+        """True if there are results of the domains (``per_domain``), or of the whole model."""
+        if self.frequencies is None or len(self.frequencies) == 0:
+            return False                       # not usable without their frequencies
+        if per_domain:
+            return bool(self._Z_per_domain) or self._foms_cache is not None
+        return (self._Z_matrix is not None or self._Z_global_coupled is not None
+                or self._fom_cache is not None)
+
     def _has_valid_results(self) -> bool:
         """True if this solver already holds usable sweep results."""
-        has_results = (
-            (self._S_matrix is not None and self._Z_matrix is not None)
-            or bool(self._S_per_domain)
-            or self._Z_global_coupled is not None
-            or self._foms_cache is not None
-            or self._fom_cache is not None
-        )
-        # Results are only usable if frequencies are also present.
-        if has_results and (self.frequencies is None or len(self.frequencies) == 0):
-            has_results = False
-        return has_results
+        return self._holds(True) or self._holds(False)
+
+    def _asked_per_domain(self, option: Optional[bool], solving: bool) -> bool:
+        """True if a request is for the domains one by one, False if for the whole model.
+
+        Without the ``per_domain`` option it is for what is stored, or for the domains
+        if the model is solved anew (``solving``).
+        """
+        if not self.is_compound:
+            return False
+        if option is None:
+            return solving or self._holds(True) or not self._holds(False)
+        return bool(option)
+
+    def _missing_results(self, per_domain: bool, cfg: Dict) -> List[str]:
+        """What a request asks for by name and the stored results do not have, listed
+        like its other differences. An option left out asks for nothing."""
+        if not self._holds(per_domain):
+            return ([f"per_domain: {not per_domain} -> {per_domain}"]
+                    if self._holds(not per_domain) else [])
+        missing = []
+        with_ports = [k for k in self._systems(per_domain) if self._n_port_modes_of(k)]
+        if cfg.get('store_snapshots') and not self._port_snapshots_available(with_ports):
+            missing.append("store_snapshots: False -> True")
+        if cfg.get('compute_s_params') and (
+                not self._S_per_domain if per_domain else self._S_matrix is None):
+            missing.append("compute_s_params: False -> True")
+        return missing
+
+    def _discard_results(self, per_domain: Optional[bool] = None) -> None:
+        """Drop results that are solved again, and the models reduced from them: those of
+        the domains (True), of the whole model (False) or of both (None).  Their folders
+        go with the next save()."""
+        if per_domain is not True:
+            if self._fom_cache:
+                self._fom_cache.clear_rom()
+            self._stale_on_disk.add('fom')
+        if per_domain is not False:
+            if self._foms_cache:
+                self._foms_cache.clear_roms()
+            self._stale_on_disk.add('foms')
+        self._clear_results(per_domain)
 
     def _cached_results_or_none(self, diffs, compute_s_params,
                                 per_domain, global_method) -> Optional[Dict]:
-        """Rerun protection: return existing results instead of recomputing.
+        """The stored results in place of a solve, or None if there are none.
 
-        Called only when ``rerun=False``.  Returns the cached results dict if
-        valid results exist (warning if the config changed since they were
-        made), or ``None`` to proceed with the compute.
+        ``diffs``: how they differ from the request, which is only allowed with
+        ``rerun=False`` and is warned about.
         """
         if self._has_valid_results():
+            if not self._holds(per_domain):
+                per_domain = not per_domain          # what there is
             if diffs:
                 pr.warning("The stored results do not match this request",
                            context=self._subject(), items=self._diff_items(diffs),
@@ -263,11 +313,6 @@ class StoredResultsMixin:
         Saving only ``fds/`` left ``project.json``, the geometry and the mesh
         unwritten, so reopening the project found nothing to load.
         """
-        if self._stale_on_disk and self._project_path is not None:
-            # the saved results belong to an earlier geometry
-            for name in ('fom', 'foms'):
-                shutil.rmtree(Path(self._project_path) / 'fds' / name, ignore_errors=True)
-            self._stale_on_disk = False
         if self._project_ref is not None:
             self._project_ref.save()
         elif self._project_path is not None:
@@ -327,6 +372,13 @@ class StoredResultsMixin:
             fds_path = project_path / 'fds'
             fds_path.mkdir(parents=True, exist_ok=True)
 
+        own = Path(self._project_path) / 'fds' if self._project_path else None
+        if self._stale_on_disk and own is not None and own.resolve() == fds_path.resolve():
+            # results of an earlier request: they do not belong to the config below
+            for name in sorted(self._stale_on_disk):
+                shutil.rmtree(own / name, ignore_errors=True)
+            self._stale_on_disk = set()
+
         self._project_name = project_name
         self._project_path = project_path
 
@@ -356,6 +408,8 @@ class StoredResultsMixin:
             # only its maximum
             "nportmodes_spec": self._nportmodes_spec,
             "port_mode_order": self._port_mode_order,
+            **{option: as_saved(getattr(self, attribute))
+               for option, attribute in self.PORT_SETTINGS.items()},
             "z_reference": getattr(self, '_z_reference', self.Z_REFERENCE_VERSION),
             "global_matrices_assembled": self._global_matrices_assembled,
             "per_domain_matrices_assembled": self._per_domain_matrices_assembled,
@@ -482,7 +536,7 @@ class StoredResultsMixin:
                        note="They were saved by an older version, which took a port over "
                             "several solids for one between two domains. They are not used.",
                        hint="Call `proj.fds.solve(...)` again.")
-            fds._stale_on_disk = True
+            fds._stale_on_disk = {'fom', 'foms'}
         else:
             fds._load_internal(path, config)
         if bc is None:
@@ -524,6 +578,9 @@ class StoredResultsMixin:
         self._global_matrices_assembled = config.get("global_matrices_assembled", False)
         self._per_domain_matrices_assembled = config.get("per_domain_matrices_assembled", False)
         self._current_global_method = config.get("current_global_method", None)
+        for option, attribute in self.PORT_SETTINGS.items():
+            if config.get(option) is not None:
+                setattr(self, attribute, config[option])
         self._beam_fingerprint = (config.get("beam") or {}).get("fingerprint")
         
         # Robustly reconstitute frequencies from metadata right away
@@ -535,9 +592,13 @@ class StoredResultsMixin:
         fom_root_single = path / "fom"
         fom_root_compound = path / "foms"
 
+        def has_results(folder: Path) -> bool:
+            """False without the folder, or if it holds nothing but eigenmodes."""
+            return folder.is_dir() and any(p.name != "eigenmodes" for p in folder.iterdir())
+
         # 1. Result caches (Mirroring the hierarchy)
         # Load per-domain results for compound systems
-        if fom_root_compound.exists() and self.is_compound:
+        if self.is_compound and has_results(fom_root_compound):
             from cavsim3d.solvers.results import FOMCollection
             try:
                 # FOMCollection.load handles matrix loading into self (the _fds_ref)
@@ -557,7 +618,7 @@ class StoredResultsMixin:
                            context=str(fom_root_compound), exc=e)
                 
         # Load global 'fom' results (exists for single structures AND compound structures with global solve)
-        if fom_root_single.exists():
+        if has_results(fom_root_single):
             from cavsim3d.solvers.results import FOMResult
             try:
                 # FOMResult.load handles matrix loading into self (the _solver_ref)
@@ -573,6 +634,7 @@ class StoredResultsMixin:
                     self._Z_matrix = self._Z_global_coupled
                 if self._S_matrix is None:
                     self._S_matrix = self._S_global_coupled
+                self._current_global_method = 'coupled'
 
                 # Nested ROM inside fom/rom
                 rom_path = fom_root_single / "rom"
@@ -608,6 +670,15 @@ class StoredResultsMixin:
                         fes_full=self._fes_global
                     )
 
+                    self.port_solver.impedance_reference = self.impedance_reference
+                    # an older config.json does not say where the modes come from
+                    self.port_mode_source = config.setdefault(
+                        'mode_source', self.port_solver.mode_source)
+                    self.port_mode_source_internal = config.setdefault(
+                        'mode_source_internal', self.port_solver.mode_source_internal)
+                    if self.frequencies is not None:       # quasi-TEM modes depend on it
+                        self._port_modes_fmax = float(np.max(self.frequencies))
+
                     # Projects saved before port media were persisted
                     if not self.port_solver.port_media_eps:
                         self._attach_port_media(self.port_solver)
@@ -641,8 +712,17 @@ class StoredResultsMixin:
         if self._z_reference < self.Z_REFERENCE_VERSION and self.port_solver is not None:
             self._upgrade_saved_reference()
 
-        # 3. Load eigenmodes
-        self.load_eigenmodes()
+        if self._holds(True) and self._holds(False):
+            self._leave_out_older_results(config)
+
+        # 3. Load eigenmodes (those of a single part came with its results), and keep
+        #    the ones of this mesh and order
+        if self.is_compound or not self._eigenvectors_cache:
+            self.load_eigenmodes(path / self.project_sub_path.name / "eigenmodes")
+        for key, vectors in list((self._eigenvectors_cache or {}).items()):
+            fes = self._fes_global if key == 'global' else self._fes.get(key)
+            if fes is not None and len(vectors) != fes.ndof:
+                del self._eigenvectors_cache[key], self._eigenvalues_cache[key]
 
         # ------------------------------------------------------------------
         # 3. Snapshots (Legacy and Per-Domain)
@@ -667,25 +747,63 @@ class StoredResultsMixin:
 
         pr.debug(f"solver loaded from {path}")
 
-    def _clear_results(self) -> None:
-        """Clear previous solve results."""
-        self._Z_per_domain = {}
-        self._S_per_domain = {}
-        self._Z_global_coupled = None
-        self._S_global_coupled = None
-        # The base-class matrices back .fom and the S computation; a stale
-        # global Z would otherwise survive a per-domain-only re-solve.
-        self._Z_matrix = None
-        self._S_matrix = None
+    def _leave_out_older_results(self, config: dict) -> None:
+        """Of a project with results of both kinds, leave out those config.json does not
+        describe.  Earlier versions kept the saved results of the whole model when the
+        domains were solved for another band or order, and the reverse."""
+        band = [config.get(key) for key in ("fmin", "fmax", "nsamples")]
+        if None in band:
+            return
+        band = np.linspace(*band) * 1e9
+        for per_domain in (True, False):
+            f = (self._foms_cache if per_domain else self._fom_cache).frequencies
+            spaces = ([(self.K.get(d), self._fes.get(d)) for d in self.domains] if per_domain
+                      else [(self.K_global, self._fes_global)])
+            if ((f is None or (len(f) == len(band) and np.allclose(f, band, rtol=1e-9)))
+                    and all(K is None or fes is None or K.shape[0] == fes.ndof
+                            for K, fes in spaces)):
+                continue
+            self._clear_results(per_domain)
+            self._stale_on_disk.add('foms' if per_domain else 'fom')
+            if per_domain:                     # assembled again by the next solve
+                self.K, self.M, self.B, self.C, self.D = {}, {}, {}, {}, {}
+            else:
+                self.K_global = self.M_global = self.B_global = None
+                self.C_global = self.D_global = None
+            pr.warning(f"The saved results leave out the "
+                       f"{'domains' if per_domain else 'whole model'}",
+                       context=self._subject(),
+                       note="They belong to an earlier request, which an older version kept "
+                            "beside the results of a later one. They are not used.",
+                       hint=f"`proj.fds.solve(..., per_domain={per_domain})` solves for them "
+                            f"again.")
+        self.frequencies = band
+
+    def _clear_results(self, per_domain: Optional[bool] = None) -> None:
+        """Clear the results of the domains (True), of the whole model (False) or of both
+        (None).  Those of one kind stay valid when the other is solved for the same request."""
+        if per_domain is not False:
+            self._Z_per_domain = {}
+            self._S_per_domain = {}
+            self._foms_cache = None
+        if per_domain is not True:
+            self._Z_global_coupled = None
+            self._S_global_coupled = None
+            # The base-class matrices back .fom and the S computation; a stale
+            # global Z would otherwise survive a per-domain-only re-solve.
+            self._Z_matrix = None
+            self._S_matrix = None
+            self._current_global_method = None
+            self._fom_cache = None
         self._invalidate_cache()
         self._z_reference = self.Z_REFERENCE_VERSION
-        self._current_global_method = None
-        self.snapshots = {}
-        self._residuals = {}
-        # Invalidate result-object caches
-        self._fom_cache = None
-        self._foms_cache = None
-        # Clear resonant modes
-        self._resonant_mode_cache = {}
+        if per_domain is None:
+            self.snapshots = {}
+            self._residuals = {}
+            self._resonant_mode_cache = {}
+        else:
+            for key in self._systems(per_domain):
+                self.snapshots.pop(key, None)
+                self._residuals.pop(key, None)
         # Beam outputs belong to the port results they were solved with
-        self._clear_beam_results()
+        self._clear_beam_results(per_domain)

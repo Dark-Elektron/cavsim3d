@@ -1174,6 +1174,11 @@ def tilde_file(folder, which: str, tag: Optional[str] = None) -> Path:
     return Path(folder) / d / (f"{d}_{tag}.h5" if tag is not None else f"{d}.h5")
 
 
+def snapshot_file(folder, tag: str) -> Path:
+    """Where the field solutions of the beam in section ``tag`` are saved in ``folder``."""
+    return Path(folder) / "snapshots_beam" / f"snapshots_beam_{tag}.h5"
+
+
 def _legacy_csc_file(folder, tag: Optional[str] = None) -> Path:
     d = LEGACY_CSC_DIR
     return Path(folder) / d / (f"{d}_{tag}.h5" if tag is not None else f"{d}.h5")

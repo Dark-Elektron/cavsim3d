@@ -380,6 +380,15 @@ roms2 = proj2.fds.foms.reduce(tol=1e-9)     # per-solid ROMs
 concat2 = roms2.concatenate()               # STAGE 3: coupled at the junction
 res2 = concat2.solve(fmin=1.8, fmax=2.4, nsamples=100)
 print(f"   per-solid ROMs coupled: Z shape {res2['Z'].shape}")
+
+# per_domain=False solves the whole mesh as one model, with the two ends as its only ports: a
+# check on the joined ROMs.  For the same request both results are kept side by side, fds.fom
+# and fds.foms (with its roms and concat): solve() adds the one that is missing.  Another
+# request, or rerun=True, drops both.
+whole2 = proj2.fds.solve(config=dict(FOM_CFG, per_domain=False))
+joined2 = concat2.solve(frequencies=whole2["frequencies"] / 1e9)
+print(f"   whole mesh against joined ROMs: max |dS| = "
+      f"{np.abs(whole2['S'] - joined2['S']).max():.1e}")
 # NOTE: proj2.fds.foms.concatenate() (FOM-level, skipping the ROM stage) also
 # exists for validation, but it WARNS: it builds dense full-order matrices.
 # The logical path is always FOM -> ROM -> Concatenation.

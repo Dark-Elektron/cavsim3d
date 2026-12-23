@@ -107,25 +107,33 @@ class BeamMixin:
         self._beam_systems[key] = system
         return system
 
-    #: _beam_diffs() reasons that leave the port results valid
-    BEAM_DIFFS = ("a beam was added", "the beam definition changed")
-
-    def _port_snapshots_available(self) -> bool:
-        """True if every solved system kept its port solutions (h_Z needs them)."""
-        keys = list(self._Z_per_domain) or (['global'] if self._Z_matrix is not None else [])
-        return bool(keys) and all(
+    def _port_snapshots_available(self, systems: List[str]) -> bool:
+        """True if each of these solved systems kept its port solutions (h_Z needs them)."""
+        return all(
             self.snapshots.get(k) is not None
             and np.shape(self.snapshots[k])[1] == len(self.frequencies) * self._n_port_modes_of(k)
-            for k in keys)
+            for k in systems)
+
+    def _beam_snapshots_available(self, per_domain: bool) -> bool:
+        """True if the field solutions of the beam were kept, in memory or in the project."""
+        from cavsim3d.solvers.beam import snapshot_file
+        from cavsim3d.solvers.results import _safe_filename
+        folder = self._project_path and (
+            Path(self._project_path) / 'fds' / ('foms' if per_domain else 'fom'))
+        return all((self._beam_raw.get(k) or {}).get('snapshots') is not None
+                   or (folder and snapshot_file(folder, _safe_filename(k)).is_file())
+                   for k in self._systems(per_domain))
 
     def _n_port_modes_of(self, key: str) -> int:
         if key == 'global':
             return 0 if self._Z_matrix is None else int(self._Z_matrix.shape[1])
         return len(self._domain_port_mode_order(key))
 
-    def _solve_beam_only(self, store_snapshots: bool, solver_type: str, iter_opts: Dict,
-                         compute_s_params: bool, persist: bool = True) -> Optional[Dict]:
-        """Add the beam columns to stored port results.
+    def _solve_beam_only(self, per_domain: bool, store_snapshots: bool, solver_type: str,
+                         iter_opts: Dict, compute_s_params: bool,
+                         persist: bool = True) -> Optional[Dict]:
+        """Add the beam columns to stored port results, of the domains (``per_domain``)
+        or of the whole model.
 
         A(w) is assembled and factorised (or preconditioned) again per
         sample for the beam's right-hand sides; h_Z comes from the stored port
@@ -134,15 +142,14 @@ class BeamMixin:
         the caller saves the beam results where they belong.
         """
         self._sync_and_validate_mesh()
-        self._beam_raw, self._beam_systems, self._beam_tilde = {}, {}, {}
-        if self._Z_per_domain:
+        self._drop_beam_columns(per_domain)
+        if per_domain:
             self._solve_per_domain(store_snapshots, solver_type=solver_type,
                                    iter_opts=iter_opts, beam_only=True)
         else:
             self._solve_global_coupled(store_snapshots, solver_type=solver_type,
                                        iter_opts=iter_opts, beam_only=True)
-        self._compute_beam_tilde(compute_s_params)
-        self._beam_fingerprint = self.beam_setup.fingerprint()
+        self._compute_beam_tilde(per_domain, compute_s_params)
         if not persist:
             return None
         # the result objects in memory get the beam (their ROMs stay)
@@ -155,47 +162,62 @@ class BeamMixin:
         if getattr(self, '_checkpoint_dir', None) is None:
             from cavsim3d.solvers.sweep_checkpoint import clear_checkpoints
             clear_checkpoints(self._checkpoint_root())
-        return self._build_results_dict(compute_s_params, bool(self._Z_per_domain),
-                                        None if self._Z_per_domain else 'coupled')
+        return self._build_results_dict(compute_s_params, per_domain,
+                                        None if per_domain else 'coupled')
 
-    def _clear_beam_results(self) -> None:
-        """Drop the beam outputs (in memory; save() removes their files)."""
-        self._beam_raw = {}
-        self._beam_systems = {}
-        self._beam_tilde = {}
-        self._beam_fingerprint = None
+    def _clear_beam_results(self, per_domain: Optional[bool] = None) -> None:
+        """Drop the beam outputs of the domains (True), of the whole model (False) or of
+        both (None): in memory; save() removes their files."""
+        if per_domain is None:
+            self._beam_raw, self._beam_systems, self._beam_tilde = {}, {}, {}
+        else:
+            for store in (self._beam_raw, self._beam_systems, self._beam_tilde):
+                for key in self._systems(per_domain):
+                    store.pop(key, None)
+        if not self._beam_tilde:
+            self._beam_fingerprint = None
 
-    def _beam_diffs(self) -> List[str]:
-        """Why the stored beam results do not answer the request (empty: they do).
+    def _drop_beam_columns(self, per_domain: Optional[bool] = None) -> None:
+        """Drop the beam outputs of stored results (as :meth:`_clear_beam_results`), also
+        from the result objects in memory; the port results stay."""
+        self._clear_beam_results(per_domain)
+        if per_domain is not True and self._fom_cache is not None:
+            self._fom_cache._beam = None
+        if per_domain is not False and self._foms_cache is not None:
+            for fom in self._foms_cache:
+                fom._beam = None
+            joined = getattr(self._foms_cache, '_concat_cache', None)
+            if joined is not None and getattr(joined, '_scattering_join', False):
+                # joined through the parts' S~_CSC: meaningless without the beam
+                self._foms_cache._concat_cache = None
+                if self._project_path:
+                    import shutil
+                    shutil.rmtree(Path(self._project_path) / "fds" / "foms" / "concat",
+                                  ignore_errors=True)
 
-        A beam added, changed or removed since the results were solved; the
-        port results themselves are unaffected by the beam.
+    def _beam_diffs(self, per_domain: bool, fields: bool) -> List[str]:
+        """Why the stored beam results do not answer the request (empty: they do), which
+        is for the domains (``per_domain``) or for the whole model.
+
+        A beam added, changed or removed since the results were solved, or its field
+        solutions missing if they are asked for (``fields``); the port results
+        themselves are unaffected by the beam.
         """
         setup = self.beam_setup
-        stored = self._beam_fingerprint
         if setup is None:
-            if stored is not None or self._beam_tilde:
+            if self._beam_fingerprint is not None or self._beam_tilde:
                 pr.info("the beam was removed: its results are dropped, the port results stay")
-                self._clear_beam_results()
-                for fom in ([self._fom_cache] if self._fom_cache is not None else []) + \
-                        (list(self._foms_cache) if self._foms_cache is not None else []):
-                    fom._beam = None
-                joined = getattr(self._foms_cache, '_concat_cache', None)
-                if joined is not None and getattr(joined, '_scattering_join', False):
-                    # joined through the parts' S~_CSC: meaningless without the beam
-                    self._foms_cache._concat_cache = None
-                    if self._project_path:
-                        import shutil
-                        shutil.rmtree(Path(self._project_path) / "fds" / "foms" / "concat",
-                                      ignore_errors=True)
+                self._drop_beam_columns()
                 self._persist()          # removes the beam files
             return []
-        if not self._has_valid_results():
+        if not self._holds(per_domain):
             return []
-        if stored is None:
+        if not all(k in self._beam_tilde for k in self._systems(per_domain)):
             return ["a beam was added"]
-        if stored != setup.fingerprint():
+        if self._beam_fingerprint != setup.fingerprint():
             return ["the beam definition changed"]
+        if fields and not self._beam_snapshots_available(per_domain):
+            return ["the field solutions of the beam were not kept"]
         return []
 
     def _port_join_records(self, ports: List[str]):
@@ -213,8 +235,9 @@ class BeamMixin:
             return None, None
         return positions or None, fingerprints or None
 
-    def _compute_beam_tilde(self, compute_s_params: bool) -> None:
-        """Generalised matrices of every system solved with a beam.
+    def _compute_beam_tilde(self, per_domain: bool, compute_s_params: bool) -> None:
+        """Generalised matrices of the domains (``per_domain``) or of the whole model,
+        solved with a beam.
 
         Assembles Z~ = [[Z, k_Z], [h_Z, z_oc]] in the normalisation of the
         reported Z and converts it to S~_CSC = [[S, k], [h, z_b]] with the
@@ -225,8 +248,10 @@ class BeamMixin:
         """
         from cavsim3d.solvers import beam as bm
         setup = self.beam_setup
-        self._beam_tilde = {}
-        for key, raw in self._beam_raw.items():
+        if self._beam_fingerprint not in (None, setup.fingerprint()):
+            self._drop_beam_columns(not per_domain)     # the other results': an earlier beam
+        for key in self._systems(per_domain):
+            raw = self._beam_raw[key]
             kZ, hZ, zoc = raw['kZ'], raw['hZ'], raw['zoc']
             n_f = len(self.frequencies)
             if key == 'global':
@@ -290,3 +315,4 @@ class BeamMixin:
             if n_f and not np.all(np.isfinite(Zt)):
                 pr.warning("The generalised matrix of the beam has infinite or undefined "
                            "entries", context=(self._subject(), key))
+        self._beam_fingerprint = setup.fingerprint()

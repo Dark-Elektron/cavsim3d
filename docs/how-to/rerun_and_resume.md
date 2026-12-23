@@ -33,8 +33,9 @@ proj.fds.solve(fmin=1.5, fmax=3.0, nsamples=30)   # different request: recompute
 ```
 
 A change of frequency range, number of samples, element order or kind, port-mode counts,
-port settings, materials or geometry counts as a different request. Before recomputing,
-`solve()` prints what changed:
+port settings, materials or geometry counts as a different request. An option that is left
+out does not, except `nsamples`, which is then 100. Before recomputing, `solve()` prints what
+changed:
 
 ```text
 ● The request differs from the stored results: solving again
@@ -59,8 +60,28 @@ proj.fds.solve(fmin=4.0, fmax=5.0, nsamples=30)
 A script that runs again and builds the same geometry with the same mesh gets the stored
 results.
 
+`store_snapshots=True` or `compute_s_params=True` also solves again if the stored results were
+made without the field solutions or the S-parameters.
+
 The same rule applies to `rom.solve()` and `concat.solve()`. Recomputing a full-order sweep
 also discards the reduced and concatenated models built from it.
+
+## Solve per domain and in one piece
+
+A model of several glued parts or domains can be solved domain by domain, the default, and in
+one piece. The project keeps both results if they are for the same request:
+
+```python
+proj.fds.solve(fmin=1.0, fmax=3.0, nsamples=30)                      # proj.fds.foms
+proj.fds.solve(fmin=1.0, fmax=3.0, nsamples=30, per_domain=False)    # proj.fds.fom
+```
+
+The second call only solves the model in one piece. The results of the domains stay, with the
+models reduced and joined from them. A different request drops both results, and so does
+`rerun=True`.
+
+Without `per_domain`, a call for the same request returns what is stored: the results of the
+domains, or, if there are none, those in one piece.
 
 ## Force a recomputation
 
@@ -68,7 +89,8 @@ also discards the reduced and concatenated models built from it.
 proj.fds.solve(fmin=1.0, fmax=3.0, nsamples=30, rerun=True)
 ```
 
-`rerun=True` also discards the samples of an interrupted sweep (see below).
+`rerun=True` also discards the samples of an interrupted sweep (see below), and every other
+full-order result of the model.
 
 ## Keep the stored results whatever the request
 
@@ -90,6 +112,8 @@ same settings and the same geometry is reused, in the same session or after reop
 
     cell  reuse   geometry · its full-order results from an earlier solve
 ```
+
+In a chain, an option that is left out does count: it stands for its default.
 
 The reduced models can be rebuilt with another tolerance at any time; they are reduced from
 the stored full-order results, and a part already reduced with the same `tol` is reused:
@@ -122,8 +146,9 @@ removed once the complete results are saved.
 ## Troubleshooting
 
 - **A reopened project recomputes although nothing changed**: something in the request
-  differs from the stored one: read the list of changes `solve()` prints. A common cause is
-  passing `order` or `nportmodes` in one call and not in the other.
+  differs from the stored one: read the list of changes `solve()` prints. A common cause is an
+  option written in another way, such as `nportmodes=1` in one call and `nportmodes=[1, 1]` in
+  the other. In a chain, it can also be an option given in only one of the calls.
 - **`Could not fully delete existing project`**: another program (or a second notebook) holds
   a file of the project open. Close it and create the project again.
 

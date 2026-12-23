@@ -58,16 +58,17 @@ differ in cost and in what can be reused.
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'fontSize': '14px'}}}%%
 graph LR
-    A("Parts"):::input --> B("One mesh"):::concat --> C("FOM of the<br/>whole mesh"):::process --> D("ROM"):::output
+    A("Parts"):::input --> B("One mesh"):::concat --> C("FOM of the<br/>whole mesh"):::process
     classDef input fill:#ffe0b2,stroke:#e65100,stroke-width:2px,color:#000
     classDef process fill:#bbdefb,stroke:#1565c0,stroke-width:2px,color:#000
-    classDef output fill:#c8e6c9,stroke:#2e7d32,stroke-width:2px,color:#000
     classDef concat fill:#e1bee7,stroke:#6a1b9a,stroke-width:2px,color:#000
 ```
 
 `proj.fds.solve(..., per_domain=False)` treats the whole mesh as one system with only the
-external ports. Nothing is reused when a part changes, and the largest system is the
-whole model. It is the natural reference when checking the other two.
+external ports. Nothing is reused when a part changes, the largest system is the whole
+model, and its result is not reduced: only the domains are, one by one. It is the natural
+reference when checking the other two, and the project keeps it beside their results for the
+same request (`proj.fds.fom` beside `proj.fds.foms`).
 
 ### Per part, joined at full order
 
