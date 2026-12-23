@@ -130,7 +130,7 @@ class InfoMixin:
                 if base in seen:
                     continue
                 seen.add(base)
-                comp = entry.geometry
+                comp = entry.section
                 mesh = getattr(comp, 'mesh', None)
                 if mesh is None:
                     rows.append({'index': 0, 'section': base, 'port': '(unmeshed)',

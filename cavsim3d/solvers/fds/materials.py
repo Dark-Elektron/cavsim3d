@@ -55,6 +55,28 @@ class MaterialsMixin:
         except Exception:
             return None
 
+    def _note_assembled(self) -> None:
+        """The matrices are those of the present materials; modes of others go."""
+        self._assembled_signature = signature = self._material_signature()
+        if signature != self._matrix_materials:
+            self._matrix_materials = signature
+            self._resonant_mode_cache = {}
+            self._eigenvalues_cache = self._eigenvectors_cache = None
+
+    def _materials_changed(self) -> bool:
+        """True if the matrices were assembled with other materials."""
+        now = self._material_signature()
+        return None not in (now, self._matrix_materials) and now != self._matrix_materials
+
+    def _check_materials(self) -> None:
+        """Refuse modes of matrices that were assembled with other materials."""
+        if self._materials_changed():
+            raise self._need(
+                "The materials changed since the matrices were assembled",
+                f"{self._typed()}.solve(...)",
+                note=f"If only the resonances are needed, `{self._typed()}"
+                     f".assemble_matrices()` is enough.")
+
     def _is_lossy(self) -> bool:
         """True if any material is lossy (sigma > 0 or tan_delta > 0).
 

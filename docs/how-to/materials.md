@@ -75,7 +75,9 @@ print(guide.get_material("vacuum"))
 ## Change a material after solving
 
 Call `set_materials` again and solve with the same request. `solve()` detects the change
-and recomputes (see [How to control recomputation](rerun_and_resume.md)).
+and recomputes (see [How to control recomputation](rerun_and_resume.md)). Until then
+`proj.fds.get_resonant_frequencies()` and the eigenmode plots raise an error. If you only need
+the resonances, `proj.fds.assemble_matrices()` is enough; it drops the stored results.
 
 ## Troubleshooting
 

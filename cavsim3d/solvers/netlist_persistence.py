@@ -48,6 +48,10 @@ SECTION_CFG_KEYS = ("fmin", "fmax", "nsamples", "order", "nedelec", "nportmodes"
                     "mode_source", "mode_source_internal", "impedance_reference",
                     "qtem_ports", "qtem_conductor_bbnd", "qtem_voltage_path",
                     "store_snapshots")
+# What an option that is left out stands for: writing it out is the same request
+SECTION_CFG_DEFAULTS = {"order": 3, "nedelec": "first", "nportmodes": 1,
+                        "mode_source": "analytic", "mode_source_internal": "analytic",
+                        "impedance_reference": "line", "store_snapshots": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -483,6 +487,14 @@ def _source_domain(fom_dir: Path) -> str:
 def section_config(cfg: dict) -> dict:
     """The part of a solve config that decides a section's full-order results."""
     return as_saved({k: cfg.get(k) for k in SECTION_CFG_KEYS})
+
+
+def same_section_config(a: Optional[dict], b: Optional[dict]) -> bool:
+    """True if two :func:`section_config` records ask for the same results."""
+    def complete(cfg):
+        return {k: SECTION_CFG_DEFAULTS.get(k) if v is None else v
+                for k, v in (cfg or {}).items()}
+    return complete(a) == complete(b)
 
 
 def geometry_signature(geometry) -> str:

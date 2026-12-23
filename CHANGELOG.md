@@ -267,6 +267,41 @@ No version has been released yet. The entries compare with the code published on
 
 ### Fixed
 
+- **A step in a glued chain.** Where two parts of different cross-section met, the part of the
+  wider end face that the other part does not cover became an external port. It is now a wall,
+  and meshing says where the cross-section changes. S and Z of such chains were wrong, in one
+  piece and joined.
+- **Parts with several solids of one name** in a glued chain, such as two bodies `vacuum` of a
+  CAD file: the matrices of its domain were assembled once per solid, so the per-domain Z and
+  S, and everything reduced and joined from them, were wrong. The solve in one piece was
+  right. Reopening a project with such results leaves them out and says so.
+- **An assembly as a part of a chain.** `n=` inside it was ignored in a glued chain, and the
+  faces between its parts were ports of the chain. It could not be solved in a chain with
+  repeated or imported parts. It is now one domain, solved in one piece.
+- A project saved with a mesh that has one of these faults reopens without that mesh and its
+  results, and says so; `solve()` makes a new mesh.
+- Repeated or imported parts of different cross-section were joined without a message if their
+  modes have the same cutoff, such as TE10 of two guides of equal width. This is an error now.
+- `asm.show()` before `generate_mesh()` spoiled the mesh of a glued chain: its ports, walls
+  and materials had other names.
+- Parts were aligned by the middle of their bounding boxes, which put a guide beside the port
+  of a part with a coupler on its side. The ports are now placed middle on middle. A part with
+  one flat end, such as a cap, had no length and overlapped its neighbour.
+- The layout and the drawing of a chain put later parts over the copies of a repeated part.
+  They also show the length of an imported project that was solved.
+- `MicrostripLine` parts were glued with conducting outer walls and a separate port per
+  material. Gluing them is refused, with the call that couples them.
+- The sign of a quasi-TEM mode, and with it the phase of S21, was arbitrary from one solve to
+  the next. The field now points along the voltage path.
+- After a change of materials, `proj.fds.get_resonant_frequencies()` returned the modes of the
+  former ones until the next solve, and `plot_eigenmode()` also after it. The former now asks
+  for a solve, the latter shows the new mode.
+- After a change of the beam, a reduced model still gave the impedance of the earlier beam.
+  Its beam columns are now dropped, its port results stay.
+- In a chain of repeated or imported parts, writing out a default such as `nedelec="first"`
+  solved the parts again.
+- A reduction that failed left a folder with only a log, which was reported as a damaged model
+  on reopening.
 - `solve(per_domain=True)` after a solve of the whole model, and `per_domain=False` after a
   solve of its domains, returned the stored results of the other kind, although the errors
   "No results per domain yet" and "there is no result for the whole model" recommend these

@@ -218,6 +218,7 @@ class FrequencyDomainSolver(
 
         # Reset resonant mode cache
         self._resonant_mode_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self._matrix_materials = None           # those the matrices were assembled with
 
         # Beam excitation (solvers/beam.py): the beams of a solver without a
         # project, the beam outputs of the last solve per system ('global' or
@@ -972,6 +973,8 @@ class FrequencyDomainSolver(
             return {self.domains[0]: res, 'global': res}
         if single and domain == self.domains[0] and domain not in self.M:
             domain = 'global'
+
+        self._check_materials()
 
         # Check cache first
         cache_key = f"{domain}_{filter_static}_{min_eigenvalue}_{n_modes}_{sigma}"

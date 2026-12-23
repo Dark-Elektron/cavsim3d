@@ -411,6 +411,7 @@ class StoredResultsMixin:
             **{option: as_saved(getattr(self, attribute))
                for option, attribute in self.PORT_SETTINGS.items()},
             "z_reference": getattr(self, '_z_reference', self.Z_REFERENCE_VERSION),
+            "solids_once": True,        # see _leave_out_repeated_solids
             "global_matrices_assembled": self._global_matrices_assembled,
             "per_domain_matrices_assembled": self._per_domain_matrices_assembled,
             "current_global_method": self._current_global_method,
@@ -490,7 +491,8 @@ class StoredResultsMixin:
                        geometry: Optional[BaseGeometry] = None,
                        mesh=None,
                        order: int = 3,
-                       bc: Optional[str] = None) -> 'FrequencyDomainSolver':
+                       bc: Optional[str] = None,
+                       outdated: bool = False) -> 'FrequencyDomainSolver':
         """
         Load a solver state from a specific directory.
         
@@ -504,6 +506,8 @@ class StoredResultsMixin:
         bc : str, optional
             The conducting walls given to the project. Without it they follow the
             geometry when that is changed.
+        outdated : bool
+            The results are of a mesh that is not used any more: leave them out.
         """
         import json
         from pathlib import Path
@@ -537,8 +541,15 @@ class StoredResultsMixin:
                             "several solids for one between two domains. They are not used.",
                        hint="Call `proj.fds.solve(...)` again.")
             fds._stale_on_disk = {'fom', 'foms'}
+        elif outdated:
+            fds._stale_on_disk = {'fom', 'foms'}
         else:
             fds._load_internal(path, config)
+            fds._leave_out_repeated_solids(config)
+            before = _split_record(config.get("geometry_history") or [])[2]
+            if geometry is not None and mesh is not None:
+                same = before == _split_record(fds._geometry_record())[2]
+                fds._matrix_materials = fds._material_signature() if same else ()
         if bc is None:
             fds._geometry_bc = config.get("geometry_bc", fds.bc)
         fds._mesh_record = config.get("geometry_history") or []
@@ -596,6 +607,8 @@ class StoredResultsMixin:
             """False without the folder, or if it holds nothing but eigenmodes."""
             return folder.is_dir() and any(p.name != "eigenmodes" for p in folder.iterdir())
 
+        from cavsim3d.rom.reduction import ModelOrderReduction, holds_model
+
         # 1. Result caches (Mirroring the hierarchy)
         # Load per-domain results for compound systems
         if self.is_compound and has_results(fom_root_compound):
@@ -608,8 +621,7 @@ class StoredResultsMixin:
                 
                 # Nested ROMs inside foms/roms
                 roms_path = fom_root_compound / "roms"
-                if roms_path.exists():
-                    from cavsim3d.rom.reduction import ModelOrderReduction
+                if holds_model(roms_path):
                     from cavsim3d.solvers.results import ROMCollection
                     mor_loaded = ModelOrderReduction.load(roms_path, solver=self)
                     self._foms_cache._roms_cache = ROMCollection(_fds_ref=self, _mor_ref=mor_loaded)
@@ -638,8 +650,7 @@ class StoredResultsMixin:
 
                 # Nested ROM inside fom/rom
                 rom_path = fom_root_single / "rom"
-                if rom_path.exists():
-                    from cavsim3d.rom.reduction import ModelOrderReduction
+                if holds_model(rom_path):
                     self._fom_cache._rom_cache = ModelOrderReduction.load(rom_path, solver=self)
             except Exception as e:
                 pr.warning("Could not load the full-order results",
@@ -746,6 +757,28 @@ class StoredResultsMixin:
 
 
         pr.debug(f"solver loaded from {path}")
+
+    def _leave_out_repeated_solids(self, config: dict) -> None:
+        """Leave out results of the domains of a glued chain in which a part has several
+        solids of one name: earlier versions assembled such a part once per solid."""
+        from collections import Counter
+        from cavsim3d.geometry.assembly import Assembly
+        shape = getattr(self.geometry, 'geo', None)
+        if (config.get("solids_once") or not self._holds(True) or shape is None
+                or not isinstance(self.geometry, Assembly)):
+            return
+        parts = [n.split('/', 1)[0] for n, count in
+                 Counter(s.name or '' for s in shape.solids).items() if count > 1]
+        if not parts:
+            return
+        self._clear_results(True)
+        self._stale_on_disk.add('foms')
+        self.K, self.M, self.B, self.C, self.D = {}, {}, {}, {}, {}
+        self._per_domain_matrices_assembled = False
+        pr.warning("The saved results leave out the domains", context=self._subject(),
+                   note=f"An older version counted the solids of {pr.listed(parts)} more than "
+                        "once. The results are not used.",
+                   hint="`proj.fds.solve(..., per_domain=True)` solves for them again.")
 
     def _leave_out_older_results(self, config: dict) -> None:
         """Of a project with results of both kinds, leave out those config.json does not

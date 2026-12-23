@@ -1451,6 +1451,10 @@ class BeamResultMixin:
         b = getattr(self, '_beam', None)
         if not b:
             from cavsim3d.utils.printing import error_text
+            if getattr(getattr(self, 'solver', None), 'beam_setup', None) is not None:
+                raise RuntimeError(error_text(          # reduced before the beam was there
+                    "This reduced model does not have the project's beam",
+                    hint="Run `reduce(tol=1e-6)` again after the solve with the beam."))
             raise RuntimeError(error_text(
                 "There are no beam results here", hint="Put a beam into the model with "
                 "`proj.add_beam(...)` and solve again."))

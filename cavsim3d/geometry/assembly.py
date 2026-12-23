@@ -123,13 +123,92 @@ class ComponentEntry:
     metadata: Dict[str, Any] = field(default_factory=dict)
     position: Optional[Tuple[float, float, float]] = None  # add(position=...): it stays there
     offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)   # moved by translate()
+    # The middle of the two faces that meet the neighbours (part's own coordinates),
+    # and whether they are known: those of an imported project that was not solved are not
+    ends: Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]] = None
+    measured: bool = True
+
+    @property
+    def copies(self) -> int:
+        return int(self.metadata.get('n', 1))
+
+    @property
+    def step(self) -> Tuple[float, float, float]:
+        """From one copy to the next: its first end is on the last end of the other."""
+        if self.ends is None:
+            return (0.0, 0.0, 0.0)
+        return tuple(b - a for a, b in zip(*self.ends))
 
     @property
     def placed_bounds(self) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-        """The bounds in the coordinates of the assembly."""
+        """The bounds of all its copies in the coordinates of the assembly."""
         t = self.transform.translation
+        last = [(self.copies - 1) * s for s in self.step]
         lo, hi = self.original_bounds
-        return tuple(lo[i] + t[i] for i in range(3)), tuple(hi[i] + t[i] for i in range(3))
+        return (tuple(lo[i] + t[i] + min(last[i], 0.0) for i in range(3)),
+                tuple(hi[i] + t[i] + max(last[i], 0.0) for i in range(3)))
+
+    @property
+    def placed_ends(self) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+        """The first end of the first copy and the last end of the last one."""
+        t = self.transform.translation
+        first, last = self.ends
+        return (tuple(first[i] + t[i] for i in range(3)),
+                tuple(last[i] + t[i] + (self.copies - 1) * self.step[i] for i in range(3)))
+
+    def measure(self, axis: int) -> None:
+        """Take the bounds and the ends along *axis* from the geometry as it is now."""
+        if _is_netlist_ref(self.geometry):
+            self._measure_import(axis)
+            return
+        self.original_bounds = lo, hi = self._compute_bounds()
+        ends = []
+        for at in (lo[axis], hi[axis]):
+            end = [(a + b) / 2 for a, b in zip(lo, hi)]
+            port = self._port_at(axis, at)
+            if port is not None and max(abs(port[i] - end[i])
+                                        for i in range(3) if i != axis) > _TOUCH:
+                end = list(port)
+            end[axis] = at
+            ends.append(tuple(end))
+        self.ends = tuple(ends)
+
+    def _port_at(self, axis: int, at: float):
+        """The middle of the port in the end plane at *at*: a part with something at its
+        side joins at its port, not at the middle of its box.  None if there is no port,
+        or none that is larger than the others."""
+        boxes: Dict[str, list] = {}
+        shape = getattr(self.as_placed(), 'geo', None)
+        for face in (shape.faces if shape is not None else ()):
+            if is_port_name(face.name):
+                lo, hi = face.bounding_box
+                if hi[axis] - lo[axis] < 1e-6 and abs((lo[axis] + hi[axis]) / 2 - at) < 1e-6:
+                    box = boxes.setdefault(face.name, [list(lo), list(hi), 0.0])
+                    box[0] = [min(a, lo[i]) for i, a in enumerate(box[0])]
+                    box[1] = [max(a, hi[i]) for i, a in enumerate(box[1])]
+                    box[2] += face.mass
+        found = sorted(boxes.values(), key=lambda box: -box[2])
+        if not found or (len(found) > 1 and found[1][2] > 0.99 * found[0][2]):
+            return None
+        return [(a + b) / 2 for a, b in zip(found[0][0], found[0][1])]
+
+    def _measure_import(self, axis: int) -> None:
+        """An imported project has no shape here, but its solve saved where its ports are."""
+        from cavsim3d.solvers.netlist_persistence import port_geometry_from_project
+        ports = port_geometry_from_project(
+            Path(getattr(self.geometry, 'project_path', self.geometry)))
+        ends = []
+        for side in (-1, 1):
+            facing = [g['center'] for g in ports.values() if g.get('center') and g.get('normal')
+                      and side * g['normal'][axis] > 0.9]
+            if facing:
+                ends.append(tuple(max(facing, key=lambda c: side * c[axis])))
+        self.measured = len(ends) == 2 and ends[1][axis] > ends[0][axis]
+        if self.measured:
+            self.ends = tuple(ends)
+            self.original_bounds = (tuple(map(min, *ends)), tuple(map(max, *ends)))
+        else:
+            self.original_bounds, self.ends = ((0, 0, 0), (1, 1, 1)), None
 
     def place_at(self, translation) -> None:
         self.transform = Transform3D(translation=tuple(float(v) for v in translation),
@@ -154,7 +233,7 @@ class ComponentEntry:
     def _compute_bounds(self) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
         geo = self.as_placed()
         if isinstance(geo, (str, Path)) or hasattr(geo, 'project_path'):
-            # Netlist reference to an existing project: no geometry to measure.
+            # Netlist reference to an existing project: see _measure_import
             return ((0, 0, 0), (1, 1, 1))
         if isinstance(geo, Assembly):
             return geo.get_assembly_bounds()
@@ -179,7 +258,23 @@ class ComponentEntry:
     def is_assembly(self) -> bool:
         """Check if this entry contains a sub-assembly."""
         return isinstance(self.geometry, Assembly)
-    
+
+    @property
+    def section(self):
+        """What is meshed and solved for this part of a coupled chain: its geometry, or
+        a sub-assembly in one piece (an assembly with it as the only part)."""
+        if not self.is_assembly:
+            return self.geometry
+        if not self.geometry._is_built:
+            self.geometry.build()
+        made = self.__dict__.get('_section')
+        if made is None or made[0] is not self.geometry.geo:
+            whole = Assembly(main_axis=self.geometry.main_axis)
+            whole._announced = True                 # the chain it is part of prints the layout
+            whole.add(self.base_name, self.geometry)
+            made = self.__dict__['_section'] = (self.geometry.geo, whole)
+        return made[1]
+
     @property
     def size(self) -> Tuple[float, float, float]:
         if self.original_bounds is None:
@@ -654,6 +749,8 @@ class Assembly(BaseGeometry):
         """Build a component on the way in, as add() does."""
         if _is_netlist_ref(geometry):
             return  # existing-project reference; resolved at concatenation time
+        if geometry is self:
+            raise ValueError("An assembly cannot be a part of itself")
         if isinstance(geometry, Assembly):
             if not geometry._is_built:
                 geometry.build()
@@ -734,18 +831,19 @@ class Assembly(BaseGeometry):
         except Exception:
             pass
         rows = []
-        placed = True                        # an imported project has no length here
+        placed = True             # until an imported project that was not solved yet
         for i, key in enumerate(self._component_order, 1):
             e = self._components[key]
-            n = int(e.metadata.get('n', 1))
+            n = e.copies
             extra = (f" ×{n}" if n > 1 else "") + (", flipped" if e.metadata.get('flip') else "")
-            if _is_netlist_ref(e.geometry):
-                where, placed = "imported project", False
-            elif not placed:
-                where = "after it"
-            else:
+            imported = "imported project" if _is_netlist_ref(e.geometry) else ""
+            placed = placed and e.measured
+            if placed:
                 lo, hi = (bound[idx] for bound in e.placed_bounds)
                 where = f"{self.main_axis.lower()} from {lo:.4g} to {hi:.4g} m"
+            else:
+                where = "" if imported else "after it"
+            where = " · ".join(filter(None, (where, imported)))
             rows.append(pr.Item(f"{i}. {key}{extra}", aside=where))
         return rows
 
@@ -882,21 +980,22 @@ class Assembly(BaseGeometry):
     # Layout Computation
     # =========================================================================
 
-    def compute_layout(self) -> 'Assembly':
+    def compute_layout(self, glued: Optional[bool] = None) -> 'Assembly':
         """Place every part.
 
         A part added with ``position=`` stays there, and the first one sits at its own
         origin.  The others stand end to end in list order, with the gap asked for:
         after the part before them, or before the part after them if they hang on one
         placed further along.  :meth:`translate` moves a part from that place.
+        Across the main axis, the ports that meet are placed middle on middle.
+        ``glued``: as one shape, whatever the mesh strategy (:meth:`build`).
         """
         if self._layout_computed or not self._components:
             return self
         order, axis = self._component_order, self._AXIS_IDX[self.main_axis]
         entries = [self._components[key] for key in order]
         for entry in entries:
-            if not _is_netlist_ref(entry.geometry):
-                entry.original_bounds = entry._compute_bounds()
+            entry.measure(axis)
 
         n = len(entries)
         positions = [entry.position for entry in entries]
@@ -904,20 +1003,26 @@ class Assembly(BaseGeometry):
         gaps = [0.0] + [next((c.gap for c in self._connections
                               if {c.from_key, c.to_key} == {a, b}), 0.0)
                         for a, b in zip(order, order[1:])]
-        if self.mesh_strategy != 'glued' and self.resolved_mesh_strategy()[0] == 'coupled':
+        if not glued and self.mesh_strategy != 'glued' \
+                and self.resolved_mesh_strategy()[0] == 'coupled':
             # joined port to port, wherever they were to be placed
             positions, offsets, gaps = [None] * n, [(0.0, 0.0, 0.0)] * n, [0.0] * n
 
         def place(i, other=None):
             """Part i at its own position, or end to end with the part *other*."""
             to = list(positions[i] or (0.0, 0.0, 0.0))
+            entry = entries[i]
             if other is not None:
-                lo, hi = entries[i].original_bounds
-                lo_other, hi_other = entries[other].placed_bounds
-                to = [(lo_other[k] + hi_other[k]) / 2 - (lo[k] + hi[k]) / 2 for k in range(3)]
-                to[axis] = (hi_other[axis] - lo[axis] + gaps[i] if other < i
-                            else lo_other[axis] - hi[axis] - gaps[other])
-            entries[i].place_at(a + b for a, b in zip(to, offsets[i]))
+                entry.place_at((0.0, 0.0, 0.0))
+                (first, last), (first_other, last_other) = (
+                    e.placed_ends if e.measured else e.placed_bounds
+                    for e in (entry, entries[other]))
+                here, there = (first, last_other) if other < i else (last, first_other)
+                to = [b - a for a, b in zip(here, there)]
+                if not (entry.measured and entries[other].measured):       # for a drawing
+                    to = [0.0 if k != axis else v for k, v in enumerate(to)]
+                to[axis] += gaps[i] if other < i else -gaps[other]
+            entry.place_at(a + b for a, b in zip(to, offsets[i]))
 
         sides = self._neighbours(positions)
         for i in range(n):
@@ -998,10 +1103,22 @@ class Assembly(BaseGeometry):
         
         # The layout measures the sub-assemblies, so build them first
         for entry in self._components.values():
+            if _is_netlist_ref(entry.geometry):
+                raise ValueError(pr.error_text(
+                    f"'{entry.key}' is an imported project: it has results, but no shape that "
+                    f"could be glued to other parts",
+                    hint="Add it to the chain itself, not to an assembly inside the chain."))
+            if getattr(entry.geometry, 'qtem_conductor_bbnd', None):
+                raise ValueError(pr.error_text(
+                    f"'{entry.key}' cannot be glued to other parts: its strip and ground are "
+                    f"conductors, but not its outer faces, and gluing makes every face a wall",
+                    hint="`asm.set_mesh_strategy('coupled')` solves each part on its own and "
+                         "joins them through their port modes."))
             if entry.is_assembly and not entry.geometry._is_built:
                 entry.geometry.build()
 
-        self.compute_layout()
+        self._layout_computed = False
+        self.compute_layout(glued=True)
 
         # Collect transformed shapes.
         #
@@ -1016,10 +1133,10 @@ class Assembly(BaseGeometry):
         shape_keys = []  # Track which key each shape belongs to
 
         for key in self._component_order:
-            entry = self._components[key]
-            shape = self._apply_transform(entry.geometry.geo, entry.transform)
-            self._prefix_solid_materials(shape, key)
-            shapes.append(shape)
+            copies = self._placed_shapes(self._components[key])
+            for shape in copies:
+                self._prefix_solid_materials(shape, key)
+            shapes.append(copies[0] if len(copies) == 1 else OCCGeometry(copies).shape)
             shape_keys.append(key)
 
         report = not getattr(self, '_replaying', False)
@@ -1036,9 +1153,11 @@ class Assembly(BaseGeometry):
 
         # Name solids and setup boundaries
         self._name_solids(shape_keys)
-        self._setup_boundaries()
-        if report and len(self._rows) > 1:
-            self._report_misfits(shapes)
+        self._setup_boundaries(shapes)
+        if report:
+            if len(self._rows) > 1:
+                self._report_misfits(shapes)
+            self._report_steps()
 
         self._is_built = True
         self._built_silently = not report
@@ -1119,7 +1238,7 @@ class Assembly(BaseGeometry):
         Coupled: every unique geometry part gets its own mesh (the parts are
         solved one by one and joined through their port modes); returns None.
         """
-        if not getattr(self, '_replaying', False):
+        if not getattr(self, '_replaying', False) and not self._announced:
             layout = self._layout_message('info')
             pr.notice(layout.headline, context=layout.context, items=layout.items,
                       note=layout.note)
@@ -1137,7 +1256,7 @@ class Assembly(BaseGeometry):
                                 "each is geometry and used once.")
             seen = set()
             for entry in self._components.values():
-                part = entry.geometry
+                part = entry.section
                 if _is_netlist_ref(part) or id(part) in seen:
                     continue
                 seen.add(id(part))
@@ -1156,13 +1275,12 @@ class Assembly(BaseGeometry):
 
         # Apply per-component maxh if available
         solids = list(self.geo.solids)
-        if len(solids) == len(self._component_order):
-            for i, key in enumerate(self._component_order):
-                entry = self._components[key]
-                # Try to get maxh from component geometry
-                comp_maxh = getattr(entry.geometry, 'maxh', None)
+        if len(solids) == sum(e.copies for e in self._components.values()):
+            for solid in solids:
+                entry = self._components.get((solid.name or '').split('/', 1)[0])
+                comp_maxh = getattr(getattr(entry, 'geometry', None), 'maxh', None)
                 if comp_maxh:
-                    solids[i].maxh = comp_maxh
+                    solid.maxh = comp_maxh
         
         # Call base generate_mesh which will create OCCGeometry(self.geo)
         # and respect the per-solid maxh settings.
@@ -1228,16 +1346,7 @@ class Assembly(BaseGeometry):
         component_ranges = []
         for key in shape_keys:
             entry = self._components[key]
-            trf = entry.transform
-            offset = trf.translation[axis_idx]
-            # Get the component's own extent along main axis
-            geo = entry.geometry.geo
-            try:
-                comp_solids = list(geo.solids)
-            except AttributeError:
-                comp_solids = [geo]
-            lo = min(s.bounding_box[0][axis_idx] for s in comp_solids) + offset
-            hi = max(s.bounding_box[1][axis_idx] for s in comp_solids) + offset
+            lo, hi = (bound[axis_idx] for bound in entry.placed_bounds)
             component_ranges.append((lo, hi, key))
 
         # Sort components along main axis
@@ -1283,7 +1392,8 @@ class Assembly(BaseGeometry):
                 mat_name = f"{best_key}/{orig_name}"
                 solid.mat(mat_name)
 
-            self._domain_materials[best_key].append(mat_name)
+            if mat_name not in self._domain_materials[best_key]:
+                self._domain_materials[best_key].append(mat_name)
 
         # Print domain material mapping
         for key, mats in self._domain_materials.items():
@@ -1306,115 +1416,129 @@ class Assembly(BaseGeometry):
         raise TypeError("The ports of an assembly are those of its parts: call "
                         "`define_ports()` on a part before it is added.")
 
-    def _setup_boundaries(self) -> None:
+    def _setup_boundaries(self, shapes) -> None:
+        """Name the ports of the assembly from the ports of its parts (``shapes``: the
+        parts before they were glued).
+
+        - Where a port of one part meets another part, the common face is a port
+          between them.  The rest of the port, if the other part does not cover it,
+          is a wall: the end face of the wider guide at a step.
+        - A port that meets no other part is an external port, with all its faces.
+        - A port between two solids of one part is inside a domain: it is no port here.
+
+        They are numbered ('port1', 'port2', ...) along the main axis.
         """
-        Setup boundary conditions with unified sequential port naming.
-        
-        - All flat faces perpendicular to main axis are ports
-        - Faces at the same position share the same port name (interfaces)
-        - Port numbers increase along the positive main axis direction
-        - Non-port faces are named 'wall'
-        """
+        self._steps = []                # (part, port, share of its face that is a wall)
         if self.geo is None:
             return
-        
+
         axis_idx = self._AXIS_IDX[self.main_axis]
-        tolerance = 1e-3 # 1mm grouping tolerance for ports, across the main axis
-        
-        # Step 1: Classify faces, preserving component port / interface names
         self._name_all_faces_wall()
 
-        # Step 2: Collect the real port faces inherited from the components.
-        # Each component already named its own ports ('port1', 'port2', the
-        # coaxial/TEM ports, ...).  We rebuild the assembly's ports from those
-        # actual port faces rather than guessing from face orientation, so
-        # material interfaces (vacuum↔ceramic, etc.) are never mistaken for
-        # ports and non-axial ports (coax) are not lost.
-        port_faces = []
+        def plane(lo, hi):
+            """(axis, position) of a face across a coordinate axis, else None."""
+            return next(((k, round((lo[k] + hi[k]) / 2, 5)) for k in range(3)
+                         if hi[k] - lo[k] < 1e-6), None)
 
-        try:
-            for face in self.geo.faces:
+        def sides(shape):
+            """{face: the parts it belongs to, once per solid}"""
+            out: Dict[Any, List[str]] = {}
+            for solid in shape.solids:
+                key = (solid.name or '').split('/', 1)[0]
+                for face in solid.faces:
+                    out.setdefault(face, []).append(key)
+            return out
+
+        # The ports of each part: a port is all faces of one name in one plane
+        drawn: Dict[str, List[Tuple[tuple, tuple, tuple, float]]] = {}
+        for key, shape in zip(self._component_order, shapes):
+            for face, of in sides(shape).items():
+                if is_port_name(face.name) and len(of) == 1:
+                    lo, hi = face.bounding_box
+                    drawn.setdefault(key, []).append(
+                        ((key, face.name, plane(lo, hi)), lo, hi, face.mass))
+
+        def port_of(key, lo, hi):
+            """The port of part *key* that holds a face with these bounds."""
+            holds = [(area, port) for port, lo_, hi_, area in drawn.get(key, ())
+                     if all(lo_[k] - _TOUCH <= lo[k] and hi[k] <= hi_[k] + _TOUCH
+                            for k in range(3))]
+            return min(holds, key=lambda h: h[0])[1] if holds else None
+
+        owners = sides(self.geo)
+        faces, met = [], set()                      # (centre, the ports it is of, face)
+        for face in self.geo.faces:
+            of = owners.get(face, [])
+            lo, hi = face.bounding_box
+            centre = tuple((lo[k] + hi[k]) / 2 for k in range(3))
+            if len(of) < 2:
                 if is_port_name(face.name):
-                    fbb = face.bounding_box
-                    center = tuple((fbb[0][j] + fbb[1][j]) / 2 for j in range(3))
-                    port_faces.append((center, face))
-        except Exception as e:
-            pr.warning("The ports of the parts cannot be found", exc=e,
-                       note="The assembly has no ports.")
-            self.bc = 'default'
-            self._bc_explicitly_set = True
-            return
+                    key = of[0] if of else self._component_order[0]
+                    faces.append((centre, frozenset([(key, face.name, plane(lo, hi))]), face))
+            elif len(set(of)) == 1:
+                if is_port_name(face.name):
+                    face.name = 'interface'
+            else:
+                ports = frozenset(filter(None, (port_of(key, lo, hi) for key in set(of))))
+                if ports:
+                    met |= ports
+                    faces.append((centre, ports | {'met'}, face))
+                elif is_port_name(face.name):
+                    face.name = 'interface'
 
-        if not port_faces:
+        self.bc = 'default'
+        self._bc_explicitly_set = True
+        if not faces:
             pr.warning("The parts have no ports, so the assembly has none")
-            self.bc = 'default'
-            self._bc_explicitly_set = True
             return
 
-        # Step 3: Group faces by full 3D position.
-        # Only faces that coincide in *all three* coordinates belong to the
-        # same port.  Grouping by the main-axis coordinate alone would merge
-        # distinct ports that share a plane — e.g. two coaxial couplers at the
-        # same Z but different X/Y — into one spurious interface port.  A true
-        # interface (component junction) coincides fully in 3D, so it still
-        # groups correctly.
-        port_faces.sort(key=lambda x: x[0][axis_idx])
+        # From here on in the order along the main axis
+        faces.sort(key=lambda f: f[0][axis_idx])
+        groups: Dict[frozenset, dict] = {}
+        uncovered: Dict[tuple, float] = {}
+        for centre, ports, face in faces:
+            port = next(iter(ports)) if len(ports) == 1 else None
+            if port in met:
+                face.name, face.col = 'default', (0.7, 0.7, 0.7)
+                uncovered[port] = uncovered.get(port, 0.0) + face.mass
+                continue
+            group = groups.setdefault(ports, {'position': centre[axis_idx], 'faces': []})
+            group['faces'].append(face)
+        for port, area in uncovered.items():
+            whole = sum(a for p, _lo, _hi, a in drawn.get(port[0], ()) if p == port)
+            self._steps.append((port[0], port[1], area / whole if whole else 1.0))
 
-        port_groups = []
-        for center, face in port_faces:
-            matched = False
-            for group in port_groups:
-                gc = group['center']
-                dist = sum((gc[j] - center[j]) ** 2 for j in range(3)) ** 0.5
-                if dist < tolerance and abs(gc[axis_idx] - center[axis_idx]) <= _TOUCH:
-                    group['faces'].append(face)
-                    matched = True
-                    break
-
-            if not matched:
-                port_groups.append({
-                    'center': center,
-                    'position': center[axis_idx],
-                    'faces': [face],
-                })
-
-        # Step 4: Sort groups by position and assign sequential port names
-        port_groups.sort(key=lambda g: g['position'])
-        
         self._port_info = {}
-        
-        for port_num, group in enumerate(port_groups, start=1):
+        for port_num, (ports, group) in enumerate(
+                sorted(groups.items(), key=lambda g: g[1]['position']), start=1):
             port_name = f'port{port_num}'
-            
-            is_external = len(group['faces']) == 1
-            
             for face in group['faces']:
                 face.name = port_name
                 face.col = (1, 0, 0)
-            
-            # Find which components connect at this port
-            connected_components = self._find_components_at_position(
-                group['position'], _TOUCH
-            )
-            
             self._port_info[port_name] = {
                 'position': group['position'],
                 'num_faces': len(group['faces']),
-                'type': 'external' if is_external else 'interface',
+                'type': 'interface' if 'met' in ports else 'external',
                 'axis': self.main_axis,
-                'connected_components': connected_components
+                'connected_components': self._find_components_at_position(
+                    group['position'], _TOUCH),
             }
-        
+
         # Summary
         n_external = sum(1 for p in self._port_info.values() if p['type'] == 'external')
         n_interface = sum(1 for p in self._port_info.values() if p['type'] == 'interface')
         
         pr.info(f"{pr.plural(len(self._port_info), 'port')}: {n_external} external, "
                 f"{n_interface} between parts")
-        
-        self.bc = 'default'
-        self._bc_explicitly_set = True
-    
+
+    def _report_steps(self) -> None:
+        """Say where the cross-section changes from one part to the next."""
+        items = [pr.Item(key, aside=f"{100 * share:.3g} % of {port}")
+                 for key, port, share in self._steps if share > 1e-3]
+        if items:
+            pr.notice("The cross-section changes at a joint: part of an end face is a wall",
+                      items=items)
+
     def _name_all_faces_wall(self) -> None:
         """Assign default/interface names to faces the components didn't name.
 
@@ -1505,12 +1629,8 @@ class Assembly(BaseGeometry):
             if entry.original_bounds is None:
                 continue
             
-            pmin, pmax = entry.original_bounds
-            t = entry.transform.translation
-            
-            world_min = pmin[axis_idx] + t[axis_idx]
-            world_max = pmax[axis_idx] + t[axis_idx]
-            
+            world_min, world_max = (bound[axis_idx] for bound in entry.placed_bounds)
+
             if abs(world_min - position) < tolerance:
                 connected.append((key, 'port1'))
             if abs(world_max - position) < tolerance:
@@ -1604,19 +1724,17 @@ class Assembly(BaseGeometry):
         colors = self._generate_colors(len(self._components))
         
         for i, key in enumerate(self._component_order):
-            entry = self._components[key]
-            shape = entry.geometry.geo
-            transformed = self._apply_transform(shape, entry.transform)
-            
-            if color_by_component:
-                try:
-                    for face in transformed.faces:
-                        face.col = colors[i]
-                except Exception:
-                    pass
-            
-            shapes.append(transformed)
-        
+            for transformed in self._placed_shapes(self._components[key]):
+                if color_by_component:
+                    try:
+                        for face in transformed.faces:
+                            face.col = colors[i]
+                    except Exception:
+                        pass
+                shapes.append(transformed)
+
+        if not shapes:
+            raise ValueError(self._NOTHING_TO_DRAW)
         if len(shapes) == 1:
             display_geo = shapes[0]
         else:
@@ -1626,13 +1744,28 @@ class Assembly(BaseGeometry):
         
         pr.show(self._view_message())
 
+    _announced = False              # True: its layout is not printed
+
+    _NOTHING_TO_DRAW = ("Nothing to draw: no part of this assembly has a geometry (an imported "
+                        "project carries results, not a shape).")
+
+    def _placed_shapes(self, entry: ComponentEntry) -> list:
+        """The shape of every copy of a part where it stands (none for an imported project)."""
+        if _is_netlist_ref(entry.geometry):
+            return []
+        if entry.geometry.geo is None:
+            entry.geometry.build()
+        return [self._apply_transform(entry.geometry.geo, entry.transform if not i else
+                                      entry.transform.compose(Transform3D(
+                                          translation=tuple(i * s for s in entry.step))))
+                for i in range(entry.copies)]
+
     def build_chain_geometry(self):
         """Geometry of the full chain, repeats expanded -- for INSPECTION.
 
         ``add(name, comp, n=N)`` records one component with a repeat count; the
-        glued :meth:`build` places that component once. This places all ``N``
-        instances along the main axis so the assembly can be drawn and its port
-        labels and materials checked.
+        instances stand end to end along the main axis, so the assembly can be
+        drawn and its port labels and materials checked.
 
         Deliberately geometry only: a netlist assembly has no mesh of its own,
         because every section is meshed and solved independently.
@@ -1640,42 +1773,18 @@ class Assembly(BaseGeometry):
         Returns
         -------
         OCC shape
-            Also cached on ``self.geo`` when nothing has been built yet, so
-            ``asm.geo`` and ``asm.show()`` work on a netlist.
+            Also kept as ``self.geo`` if there is none, so ``asm.geo`` and
+            ``asm.show()`` work on a coupled chain.
         """
         from netgen.occ import Glue
         if not self._components:
             raise ValueError("No components in assembly")
         self.compute_layout()
 
-        axis = {'X': 0, 'Y': 1, 'Z': 2}[self.main_axis.upper()]
-        shapes = []
-        for key in self._component_order:
-            entry = self._components[key]
-            comp = entry.geometry
-            base_geo = getattr(comp, 'geo', None)
-            if base_geo is None and hasattr(comp, 'build'):
-                comp.build()
-                base_geo = getattr(comp, 'geo', None)
-            if base_geo is None:
-                continue                      # imported section: nothing to draw
-            n = int(entry.metadata.get('n', 1))
-            try:
-                extent = entry.size[axis]
-            except Exception:
-                extent = 0.0
-            for i in range(n):
-                tf = entry.transform
-                if i:
-                    step = [0.0, 0.0, 0.0]
-                    step[axis] = i * extent
-                    tf = tf.compose(Transform3D(translation=tuple(step)))
-                shapes.append(self._apply_transform(base_geo, tf))
-
+        shapes = [shape for key in self._component_order
+                  for shape in self._placed_shapes(self._components[key])]
         if not shapes:
-            raise ValueError(
-                "Nothing to draw: no component in this assembly has geometry "
-                "(an imported section carries results, not a shape).")
+            raise ValueError(self._NOTHING_TO_DRAW)
         chain = shapes[0] if len(shapes) == 1 else Glue(shapes)
         if self.geo is None:
             self.geo = chain
@@ -1693,9 +1802,11 @@ class Assembly(BaseGeometry):
             self.inspect(**kwargs)
             return
         elif what in ("geometry", "geo"):
-            if self.geo is None:
-                # A netlist assembly is never build()-ed -- it has no mesh of
-                # its own -- but the chain still has a geometry worth seeing.
+            if self.geo is None and self.resolved_mesh_strategy()[0] == 'glued':
+                self.build()                 # generate_mesh() goes on from it
+            elif self.geo is None:
+                # A coupled chain has no shape or mesh of its own, but its parts
+                # one after the other are worth seeing.
                 self.build_chain_geometry()
             scene = Draw(self.geo, **kwargs)
         elif what == "mesh":

@@ -228,6 +228,25 @@ class CouplingMixin:
                 "Re-run/import the connected sections with the same nportmodes "
                 "on the interface ports."
             )
+        # The faces must be the same.  The modes do not tell: TE10 depends on the
+        # width of a guide only, TEM on no dimension at all.
+        shapes = [(getattr(self.structures[i], 'port_geometry', None) or {}).get(p) or {}
+                  for i, p in (portA, portB)]
+        if shapes[0].get('type') == shapes[1].get('type'):
+            for dim, name, tol in (('a', 'width', 1e-3), ('b', 'height', 1e-3),
+                                   ('radius', 'radius', 1e-2),
+                                   ('inner_radius', 'inner radius', 1e-2)):
+                da, db = (s.get(dim) for s in shapes)        # None in older records
+                if da and db and abs(da - db) > tol * max(da, db):
+                    raise ValueError(pr.error_text(
+                        f"The cross-section changes from {domA} to {domB}: "
+                        f"{name} {da:.4g} m and {db:.4g} m",
+                        context=(f"{pA} of {domA}", f"{pB} of {domB}"),
+                        note="Parts that are joined through their port modes must meet with "
+                             "the same cross-section.",
+                        hint="Put the step inside one part: glue the parts at the step in an "
+                             "`Assembly` and add that to the chain."))
+
         # Per-mode fit-check: mode k on both interfaces must be the SAME physical
         # mode (type + cutoff kc + polarization).  Matching cross-section
         # dimensions give matching kc; polarization guards against coupling e.g.

@@ -131,7 +131,7 @@ class NetlistMixin:
                 base = entry.base_name
                 if base in components:
                     continue
-                comp = entry.geometry
+                comp = entry.section
                 action = plan[base][1]
                 beam = beams.get(base)
                 is_import = isinstance(comp, (str, Path)) or hasattr(comp, 'project_path')
@@ -235,7 +235,6 @@ class NetlistMixin:
         must see the beams at the same place in their own frame.
         """
         from types import SimpleNamespace
-        from cavsim3d.geometry.assembly import Assembly
         from cavsim3d.solvers import netlist_persistence as npz
         from cavsim3d.solvers.concat.netlist import (chain_placement, netlist_instances,
                                                      netlist_joins)
@@ -243,11 +242,7 @@ class NetlistMixin:
         parts: Dict[str, object] = {}
         for key in asm._component_order:
             entry = asm._components[key]
-            if isinstance(entry.geometry, Assembly):
-                raise NotImplementedError(
-                    f"'{key}' is an assembly inside the chain: beams through coupled "
-                    "parts need every part as geometry or an imported project.")
-            parts.setdefault(entry.base_name, entry.geometry)
+            parts.setdefault(entry.base_name, entry.section)
         faces = {}
         for base, comp in parts.items():
             if isinstance(comp, (str, Path)) or hasattr(comp, 'project_path'):
@@ -327,7 +322,7 @@ class NetlistMixin:
             base = entry.base_name
             if base in plan:
                 continue
-            comp = entry.geometry
+            comp = entry.section
             beam = beams.get(base)
             beam_fp = beam.fingerprint() if beam is not None else None
             with_beam = ", with the beam" if beam is not None else ""
@@ -400,7 +395,7 @@ class NetlistMixin:
             record and cfg.get('rerun') is not True
             and record.get('rom_template') is not None
             and signature is not None and record.get('signature') == signature
-            and record.get('config') == npz.section_config(cfg)
+            and npz.same_section_config(record.get('config'), npz.section_config(cfg))
             and (beam is None or record.get('beam') == beam)
             and npz.has_staged_fom(Path(self._project_path), base))
 

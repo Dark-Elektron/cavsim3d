@@ -39,6 +39,9 @@ geometry; for your own geometry pass them as
 The quasi-TEM modes are ordered by their propagation constant, the fundamental first, as in
 CST Studio Suite, so `nportmodes=1` selects the fundamental.
 
+The electric field of the fundamental points from the ground to the strip on every port, along
+the voltage path of the geometry, so the phase of S21 is that of the line.
+
 ## Read the effective permittivity and the line impedance
 
 ```python

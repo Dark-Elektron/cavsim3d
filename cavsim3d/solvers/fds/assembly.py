@@ -56,6 +56,9 @@ class AssemblyMixin:
         """
         if self._geometry_diffs():
             self._take_geometry_mesh()
+        if self._materials_changed():
+            self._global_matrices_assembled = self._per_domain_matrices_assembled = False
+            self._discard_results()                 # they belong to the former materials
         with live.progress('Frequency domain', self._subject()) as run:
             # For single (non-compound) structures, only global matrices are needed
             if not self.is_compound:
@@ -179,7 +182,7 @@ class AssemblyMixin:
                 self.C[domain] = _real_csr(c_form.mat)
             if has_d:
                 self.D[domain] = _real_csr(d_form.mat)
-            self._assembled_signature = self._material_signature()
+            self._note_assembled()
 
             # Port basis matrix for this domain
             self._construct_domain_basis_matrix(domain, fes)
@@ -231,7 +234,7 @@ class AssemblyMixin:
         self.M_global = _real_csr(m_form.mat)
         self.C_global = _real_csr(c_form.mat) if c_form is not None else None
         self.D_global = _real_csr(d_form.mat) if d_form is not None else None
-        self._assembled_signature = self._material_signature()
+        self._note_assembled()
 
         # Port basis matrix for external ports
         self._construct_global_basis_matrix(fes)

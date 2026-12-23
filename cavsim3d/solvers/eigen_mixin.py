@@ -449,6 +449,7 @@ class EigenMixinBase:
         eigenvalues : ndarray (optional)
             Corresponding eigenvalues if return_eigenvalues=True
         """
+        self._check_materials()
         available_domains = self._get_available_eigen_domains()
 
         if not available_domains:
@@ -567,9 +568,13 @@ class EigenMixinBase:
                                                  min_eigenvalue)
         return frequency, self._reconstruct_eigenmode_field(eigenvector, domain)
 
+    def _check_materials(self) -> None:
+        """A full-order solver refuses modes of former materials here."""
+
     def _eigenpair(self, mode_index: int, domain: str, filter_static: bool = True,
                    min_eigenvalue: float = None) -> Tuple[float, np.ndarray]:
         """``(frequency [Hz], eigenvector)`` of mode *mode_index* of *domain*."""
+        self._check_materials()
         # mode_index points into the spectrum computed last (e.g. by
         # get_resonant_frequencies), so it is the mode the user just listed.
         # Recomputing a different number of modes around the shift would
@@ -1443,6 +1448,7 @@ class FDSEigenMixin(EigenMixinBase):
             domain: str
     ) -> Tuple[Any, Any, Any, int]:
         """Get system matrices from FDS."""
+        self._check_materials()
         if domain == 'global':
             if self.M_global is None:
                 raise ValueError("Global matrices not assembled")

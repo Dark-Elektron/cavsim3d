@@ -110,3 +110,24 @@ def test_qtem_persistence_roundtrip(tmp_path):
                                         "eps": {}, "zpv": zpv})
     for p in ("port1", "port2"):
         assert np.isclose(imp(p, 0, 5e9), ps.get_port_wave_impedance(p, 0, 5e9), rtol=1e-9)
+
+
+@pytest.mark.parametrize("path", [True, False])
+def test_the_sign_of_a_mode_is_fixed(path):
+    """An eigensolver returns a mode with either sign; S21 must not follow it."""
+    from ngsolve import CF, GridFunction, HCurl, x, y
+    from cavsim3d.geometry import MicrostripLine
+    from cavsim3d.solvers.ports import PortEigenmodeSolver
+
+    line = MicrostripLine(maxh=5e-3)
+    solver = PortEigenmodeSolver(line.mesh, 1, line.bc)
+    solver.port_face_region = group_port_faces(line.mesh.GetBoundaries())
+    region = line.mesh.Boundaries(solver.port_face_region["port1"])
+    field = GridFunction(HCurl(line.mesh, order=1, definedon=region))
+    field.Set(CF((x, 1 + y, 0)), definedon=region)
+    voltage = line.qtem_voltage_path("port1") if path else None
+    signs = []
+    for turn in (1, -1):
+        field.vec.data *= turn
+        signs.append(turn * solver._mode_direction(field, region, voltage, "port1"))
+    assert signs == [1.0, 1.0]

@@ -20,6 +20,8 @@ from cavsim3d.solvers.options import (FOM_SOLVE_OPTIONS, REDUCED_SOLVE_OPTIONS,
                                       check_solve_options, reduced_sweep)
 import h5py
 import json
+import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 import cavsim3d.utils.printing as pr
@@ -201,6 +203,23 @@ def _same_grid(stored, requested) -> bool:
     """True if a stored frequency grid [Hz] equals the requested one."""
     return (stored is not None and len(stored) == len(requested)
             and np.allclose(stored, requested, rtol=1e-9, atol=0.0))
+
+
+@contextmanager
+def _no_empty_folder(log_path: Optional[Path]):
+    """A reduction that fails leaves no folder with only its log behind."""
+    new = log_path is not None and not log_path.parent.exists()
+    try:
+        yield
+    except BaseException:
+        if new and log_path.parent.is_dir() and not holds_model(log_path.parent):
+            shutil.rmtree(log_path.parent, ignore_errors=True)
+        raise
+
+
+def holds_model(folder: Path) -> bool:
+    """True if a folder of reduced models holds more than log files."""
+    return folder.is_dir() and any(f.suffix != '.log' for f in folder.iterdir())
 
 
 def _port_geometry_record(port_solver, ports) -> dict:
@@ -935,7 +954,8 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             log_path = log_path / "reduce.log"
             self._reduce_log_path = str(log_path)
 
-        with pr.logged(log_path), live.progress('Reduction', self._subject()) as run:
+        with _no_empty_folder(log_path), pr.logged(log_path), \
+                live.progress('Reduction', self._subject()) as run:
             # Validate snapshots
             self._validate_snapshots_for_reduction()
 
@@ -1505,6 +1525,11 @@ class ModelOrderReduction(BaseEMSolver, ROMEigenMixin, PlotMixin, BeamResultMixi
             d = path / folder
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
+
+    def _drop_beam(self) -> None:
+        """Drop the beam columns; the ports' part of the reduced model stays."""
+        self._reduced_beam, self._beam = {}, None
+        self._beam_per_domain, self._beam_snapshots = {}, {}
 
     def _load_beam(self, path: Path) -> None:
         """Read the beam files :meth:`_save_beam` wrote."""

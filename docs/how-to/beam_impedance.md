@@ -229,6 +229,8 @@ zpar = concat.beam_impedance()
   refuses a sweep that goes further.
 - Judge the rank by the beam impedance, not by the singular values alone: the field near
   the walls dominates the snapshots, while the beam reads $E_z$ on its own line.
+- After a change of the beam, solve and call `reduce()` again. Until then the reduced model
+  keeps its port results only.
 - An imported part needs a reduced model with the beam in its own project:
   `proj.fds.fom.reduce(tol)` there, after a solve with the beam.
 - A narrow resonance (a loaded Q of 10^6 is a line 1 kHz wide at 1 GHz) falls between the

@@ -4,6 +4,7 @@ from cavsim3d.core.persistence import MeshVersionError, ProjectManager
 from pathlib import Path
 from typing import Optional, Union
 import json
+import numpy as np
 from datetime import datetime
 import shutil
 from cavsim3d.utils.io_utils import get_user_confirmation
@@ -307,6 +308,10 @@ class EMProject(pr.Viewable):
                 pr.warning("Could not load the saved mesh", context=self.name, exc=e,
                            hint="`proj.generate_mesh()` makes a new one.")
 
+        outdated = self._mesh_outdated()
+        if outdated:
+            self.mesh = None
+
         # 3. Load Solver (FDS) LAST - needs mesh for port mode reconstruction
         if metadata.get("has_fds"):
             if not (self.fds_path / "config.json").exists():
@@ -319,7 +324,8 @@ class EMProject(pr.Viewable):
                         geometry=self.geometry,
                         mesh=self.mesh,  # Pass mesh here
                         order=self._order,
-                        bc=self.bc
+                        bc=self.bc,
+                        outdated=outdated
                     )
                 except Exception as e:
                     self._fds = None
@@ -357,6 +363,34 @@ class EMProject(pr.Viewable):
         except Exception as e:
             pr.warning("Could not check the projects this one refers to", context=self.name,
                        exc=e)
+
+    def _mesh_outdated(self) -> bool:
+        """True (with a warning) if the saved mesh of a glued chain has other ports than
+        the chain: an older version named the rest of the end face at a step, and faces
+        inside a part, as ports, and built a repeated part of a sub-assembly once."""
+        from cavsim3d.geometry.assembly import Assembly
+        g = self.geometry
+        if self.mesh is None or not isinstance(g, Assembly) or not g._port_info:
+            return False
+        axis = 'XYZ'.index(g.main_axis)
+        points = self.mesh.ngmesh.Coordinates()[:, axis]
+        names, on = self.mesh.GetBoundaries(), {}
+        for el in self.mesh.ngmesh.Elements2D():
+            name = names[el.index - 1]
+            if name.lower().startswith('port'):
+                at = [points[v.nr - 1] for v in el.vertices]
+                lo, hi = on.get(name, (np.inf, -np.inf))
+                on[name] = (min(lo, *at), max(hi, *at))
+        near = 1e-5 + 2e-3 * float(np.ptp(points))
+        if set(on) == set(g._port_info) and all(
+                abs(sum(on[p]) / 2 - info['position']) < near for p, info in g._port_info.items()):
+            return False
+        pr.warning("The saved mesh is not used", context=self.name,
+                   note="An older version took faces inside the chain for ports, or left out "
+                        "copies of a repeated part. The results solved on that mesh are not used "
+                        "either.",
+                   hint="`proj.fds.solve(...)` makes a new mesh and solves again.")
+        return True
 
     @property
     def geo(self) -> Optional[BaseGeometry]:

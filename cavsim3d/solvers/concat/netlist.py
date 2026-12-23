@@ -15,31 +15,21 @@ _AXIS_IDX = {'X': 0, 'Y': 1, 'Z': 2}
 
 def netlist_instances(assembly) -> List[Tuple[str, str, str]]:
     """``(instance, component key, section)`` of every copy of every part of a
-    coupled assembly, in chain order (repeat counts and sub-assemblies
-    expanded; the copies of a part ``key`` with ``n > 1`` are ``key_1``,
-    ``key_2``, ...)."""
+    coupled assembly, in chain order (the copies of a part ``key`` with
+    ``n > 1`` are ``key_1``, ``key_2``, ...).  An assembly in the chain is one
+    part: it is solved in one piece."""
     instances = []
-
-    def _flatten(asm, prefix=""):
-        for key in asm._component_order:
-            entry = asm._components[key]
-            comp = entry.geometry
-            if entry.metadata.get("flip"):
-                raise NotImplementedError(
-                    f"'{key}' is flipped, but it is coupled through port modes "
-                    "(imported or repeated). flip is supported for parts glued "
-                    "into one mesh; a coupled part must be solved in the "
-                    "orientation it is used.")
-            n = int(entry.metadata.get("n", 1))
-            for i in range(n):
-                suffix = f"_{i + 1}" if n > 1 else ""
-                iname = f"{prefix}{key}{suffix}"
-                if isinstance(comp, type(asm)):
-                    _flatten(comp, prefix=iname + "/")
-                else:
-                    instances.append((iname, key, entry.base_name))
-
-    _flatten(assembly)
+    for key in assembly._component_order:
+        entry = assembly._components[key]
+        if entry.metadata.get("flip"):
+            raise NotImplementedError(
+                f"'{key}' is flipped, but it is coupled through port modes "
+                "(imported or repeated). flip is supported for parts glued "
+                "into one mesh; a coupled part must be solved in the "
+                "orientation it is used.")
+        n = entry.copies
+        instances += [(f"{key}_{i + 1}" if n > 1 else key, key, entry.base_name)
+                      for i in range(n)]
     if not instances:
         raise ValueError("Assembly contains no components.")
     return instances

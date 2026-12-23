@@ -23,6 +23,44 @@ proj.import_geometry("cell.step", name="cell", unit="mm", n=9)    # nine copies 
 
 A repeated part is meshed, solved and reduced once.
 
+## Join parts of different cross-sections
+
+Glue them, which is the default for plain parts used once. Where the end face of the wider
+part is not covered by its neighbour, it is a wall:
+
+```python
+proj.create_primitive("rwg", name="wide", a=0.1, b=0.05, L=0.05, maxh=0.02)
+proj.create_primitive("rwg", name="narrow", a=0.1, b=0.03, L=0.05, maxh=0.02)
+proj.generate_mesh(maxh=0.02)                 # says where the cross-section changes
+proj.fds.solve(fmin=2.0, fmax=2.6, nsamples=11, per_domain=False)      # in one piece
+```
+
+The field at the step holds many port modes. Solve such a chain in one piece, as here. If you
+solve it part by part, raise `nportmodes` of the port at the step until S no longer changes.
+
+Parts meet with the middle of their ports on each other. Use `translate()` for an offset.
+
+## Use several parts as one
+
+Put them in an `Assembly` and add that as a part. It is one domain in a glued chain. In a chain
+with repeated or imported parts it is solved in one piece, which is how a step gets into such
+a chain:
+
+```python
+from cavsim3d.geometry.assembly import Assembly
+from cavsim3d.geometry.primitives import RectangularWaveguide
+
+iris = Assembly(main_axis="Z")
+iris.add("in", RectangularWaveguide(a=0.1, b=0.05, L=0.05))
+iris.add("gap", RectangularWaveguide(a=0.1, b=0.03, L=0.02))
+iris.add("out", RectangularWaveguide(a=0.1, b=0.05, L=0.05))
+proj.add("iris", iris, n=3)                   # solved once, used three times
+```
+
+Repeated or imported parts are joined through their port modes, so they must meet with the
+same cross-section; otherwise joining raises an error. An imported project cannot be a part
+of an assembly inside a chain: add it to the chain itself.
+
 ## Insert a part elsewhere
 
 ```python
@@ -115,6 +153,8 @@ through their port modes. To override:
 ```python
 proj.geometry.set_mesh_strategy("coupled")    # or "glued"
 ```
+
+`MicrostripLine` parts must be coupled.
 
 **See also:** [Parts, joins and netlists](../explanation/parts_and_joins.md);
 [Join parts into one model](../tutorials/multi_part/combine_parts.ipynb) and

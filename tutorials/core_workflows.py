@@ -46,7 +46,10 @@ PASSIVE NETLIST: it never computes.  (The method is ``import_project``, not
 Parts are either GLUED into one conformal mesh (plain geometry, each once) or
 COUPLED through their port modes (a part is imported or repeated) -- the mesh
 summary says which; ``asm.set_mesh_strategy('glued'|'coupled')`` overrides.
-Coupled parts join through the ports that FACE each other along the axis.
+Coupled parts join through the ports that FACE each other along the axis, which
+must have the same cross-section.  Glued parts may differ: what the narrower one
+leaves uncovered is a wall.  An Assembly added as a part is ONE domain: solved in
+one piece, also in a coupled chain (how a step gets into one).
 
 An imported project is REFERENCED by default (its saved results are read where
 they are) or COPIED (``mode='copy'``, the project then stands alone;
@@ -75,6 +78,7 @@ import numpy as np
 import cavsim3d
 
 from cavsim3d.core.em_project import EMProject   # also: from cavsim3d import EMProject
+from cavsim3d.geometry.assembly import Assembly
 from cavsim3d.geometry.primitives import RectangularWaveguide
 
 WORK = Path(tempfile.mkdtemp(prefix="cavsim3d_tutorial_"))
@@ -468,6 +472,32 @@ print(f"   {len(f3)} chain modes in band; first at {f3[0]:.4f} GHz")
 cf3, cmesh3, label3 = concat3.reconstruct_chain_eigenmode(int(idx3[0]),
                                                           component="abs")
 print(f"   reconstructed '{label3}' on {cmesh3.ne} elements")
+
+# --------------------------------------------------------------------------- #
+# 3a. An assembly as a part: an iris (two steps) between repeated guides       #
+# --------------------------------------------------------------------------- #
+banner("3a. Assembly as a part:  proj.add('iris', asm) -> one domain, with steps")
+iris = Assembly(main_axis="Z")
+for piece, height in (("in", 0.05), ("gap", 0.03), ("out", 0.05)):
+    iris.add(piece, RectangularWaveguide(a=0.1, b=height, L=0.05, maxh=0.05))
+proj3a = EMProject(name="iris_chain", base_dir=str(WORK), overwrite=True)
+proj3a.create_primitive("rwg", name="lead", a=0.1, b=0.05, L=0.05, maxh=0.05, n=2)
+proj3a.add("iris", iris)
+proj3a.generate_mesh(maxh=0.03)              # says where the cross-section changes
+cfg3a = dict(fmin=2.0, fmax=2.6, nsamples=3)
+proj3a.fds.solve(**cfg3a, order=2, nportmodes=1)
+S3a = proj3a.fds.foms.reduce(tol=1e-8).concatenate().solve(**cfg3a)["S"]
+
+# The same structure glued from five plain guides and solved in one piece:
+proj3b = EMProject(name="iris_glued", base_dir=str(WORK), overwrite=True)
+for i, height in enumerate((0.05, 0.05, 0.05, 0.03, 0.05)):
+    proj3b.create_primitive("rwg", name=f"g{i}", a=0.1, b=height, L=0.05, maxh=0.05)
+proj3b.generate_mesh(maxh=0.03)
+S3b = proj3b.fds.solve(**cfg3a, order=2, nportmodes=1, per_domain=False)["S"]
+print(f"   |S11| joined {np.round(abs(S3a[:, 0, 0]), 3)}, "
+      f"in one piece {np.round(abs(S3b[:, 0, 0]), 3)}")
+assert proj3b.fds.external_ports == ["port1", "port6"]
+assert np.allclose(abs(S3a), abs(S3b), atol=0.05)
 
 
 # =========================================================================== #

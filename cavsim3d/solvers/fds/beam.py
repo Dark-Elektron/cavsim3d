@@ -180,6 +180,7 @@ class BeamMixin:
     def _drop_beam_columns(self, per_domain: Optional[bool] = None) -> None:
         """Drop the beam outputs of stored results (as :meth:`_clear_beam_results`), also
         from the result objects in memory; the port results stay."""
+        self._drop_reduced_beam(per_domain)
         self._clear_beam_results(per_domain)
         if per_domain is not True and self._fom_cache is not None:
             self._fom_cache._beam = None
@@ -194,6 +195,37 @@ class BeamMixin:
                     import shutil
                     shutil.rmtree(Path(self._project_path) / "fds" / "foms" / "concat",
                                   ignore_errors=True)
+
+    def _drop_reduced_beam(self, per_domain: Optional[bool] = None) -> None:
+        """Drop the columns of an earlier beam from the reduced models of these results.
+        What they say about the ports does not depend on the beam and stays."""
+        from cavsim3d.solvers.beam import BeamSetup
+        now = self.beam_setup.fingerprint() if self.beam_setup is not None else None
+
+        def of_earlier_beam(rom) -> bool:
+            return any(BeamSetup.from_dict(rb.setup).fingerprint() != now
+                       for rb in getattr(rom, '_reduced_beam', {}).values())
+
+        reduce = []
+        rom = getattr(self._fom_cache, '_rom_cache', None)
+        if per_domain is not True and rom is not None and of_earlier_beam(rom):
+            rom._drop_beam()
+            reduce.append(f"{self._typed()}.fom.reduce(tol=1e-6)")
+        roms = getattr(self._foms_cache, '_roms_cache', None)
+        mor = getattr(roms, '_mor_ref', None)
+        if per_domain is not False and mor is not None and of_earlier_beam(mor):
+            mor._drop_beam()
+            roms._concat_cache = mor._concatenated = None
+            if self._project_path:
+                import shutil
+                shutil.rmtree(Path(self._project_path) / "fds" / "foms" / "roms" / "concat",
+                              ignore_errors=True)
+            reduce.append(f"{self._typed()}.foms.reduce(tol=1e-6)")
+        if reduce:
+            pr.notice("The reduced model no longer has the beam", context=self._subject(),
+                      note="It was reduced with an earlier beam. Its port results stay.",
+                      hint="Run " + " and ".join(f"`{r}`" for r in reduce) +
+                           (" to add the present one." if now else " for one without a beam."))
 
     def _beam_diffs(self, per_domain: bool, fields: bool) -> List[str]:
         """Why the stored beam results do not answer the request (empty: they do), which

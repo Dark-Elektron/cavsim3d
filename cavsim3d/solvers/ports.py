@@ -1644,7 +1644,8 @@ class PortEigenmodeSolver(pr.Viewable):
                 definedon=port_region)))
             if norm_sq < 1e-20:
                 continue
-            Et_real.vec.data /= np.sqrt(norm_sq)
+            sign = self._mode_direction(Et_real, port_region, voltage_path, port)
+            Et_real.vec.data *= sign / np.sqrt(norm_sq)
 
             # Power-voltage characteristic (line) impedance for S renormalisation
             zpv = self._compute_qtem_zpv(Et_c, b.real, omega, port_region,
@@ -1706,6 +1707,38 @@ class PortEigenmodeSolver(pr.Viewable):
         gf.Set(rot.real, definedon=port_region)
         return gf
 
+    def _mode_direction(self, Et, port_region, voltage_path: Optional[Tuple],
+                        port: Optional[str]) -> float:
+        """+1 or -1: the sign that gives a real mode a fixed direction.
+
+        An eigensolver returns a mode with either sign, and S21 between two
+        ports follows the product of theirs.  The voltage along ``voltage_path``
+        (ground -> strip) is made positive or, without one, the first moment of
+        the field that is not about zero.
+        """
+        def integral(f):
+            return float(np.real(Integrate(f, self.mesh, BND, definedon=port_region)))
+
+        size = np.sqrt(max(integral(InnerProduct(Et, Et)), 0.0))
+        area = integral(CoefficientFunction(1.0))
+        if voltage_path is not None:
+            length = float(np.linalg.norm(np.subtract(voltage_path[1], voltage_path[0])))
+            V = float(np.real(self._path_voltage(Et, voltage_path, port)))
+            if np.isfinite(V) and abs(V) > 1e-3 * size * length / max(np.sqrt(area), 1e-300):
+                return 1.0 if V > 0 else -1.0
+        centre = [integral(c) / area for c in (x, y, z)]
+        arm = [c - c0_ for c, c0_ in zip((x, y, z), centre)]
+        radius = np.sqrt(area)
+        moments = [(Et[k], 1.0) for k in range(3)]
+        moments += [(Et[k] * arm[j], radius) for k in range(3) for j in range(3)]
+        moments += [(Et[k] * arm[j] * arm[i], radius ** 2)
+                    for k in range(3) for j in range(3) for i in range(j, 3)]
+        for f, scale in moments:
+            m = integral(f)
+            if abs(m) > 1e-2 * size * np.sqrt(area) * scale:
+                return 1.0 if m > 0 else -1.0
+        return 1.0
+
     def _compute_qtem_zpv(self, Et_complex, beta_real: float, omega: float,
                           port_region, voltage_path: Optional[Tuple],
                           port: Optional[str] = None) -> complex:
@@ -1722,12 +1755,21 @@ class PortEigenmodeSolver(pr.Viewable):
         if P <= 0 or voltage_path is None:
             return complex('nan')
 
+        V = self._path_voltage(Et_complex, voltage_path, port)
+        # Degenerate path (all point evaluations failed / near-zero voltage):
+        # return NaN so the impedance lookup falls back cleanly rather than
+        # renormalising S to ~0 ohm.
+        if not np.isfinite(V) or abs(V) < 1e-12:
+            return complex('nan')
+        return complex(abs(V) ** 2 / (2.0 * P))
+
+    def _path_voltage(self, Et, voltage_path: Tuple, port: Optional[str]) -> complex:
+        """Line integral of a port field along ``voltage_path`` (start, end)."""
         p0 = np.asarray(voltage_path[0], dtype=float)
         p1 = np.asarray(voltage_path[1], dtype=float)
         seg = p1 - p0
         n_samp = 200
         ts = np.linspace(0.0, 1.0, n_samp)
-        V = 0j
         Evals = np.zeros(n_samp, dtype=complex)
         # only points on the port face are located (NGSolve's point search
         # can crash for a point just off a curved mesh)
@@ -1749,19 +1791,13 @@ class PortEigenmodeSolver(pr.Viewable):
             if tris is not None and not face_contains_point(tris, pt, t1, t2):
                 continue                            # off the face: E = 0
             try:
-                val = Et_complex(self.mesh(pt[0], pt[1], pt[2], BND))
+                val = Et(self.mesh(pt[0], pt[1], pt[2], BND))
                 Evals[j] = complex(np.dot([complex(v) for v in val], seg)
                                    / (np.linalg.norm(seg) + 1e-30))
             except Exception:
                 Evals[j] = 0j
         dl = np.linalg.norm(seg)
-        V = _trapezoid(Evals, ts) * dl
-        # Degenerate path (all point evaluations failed / near-zero voltage):
-        # return NaN so the impedance lookup falls back cleanly rather than
-        # renormalising S to ~0 ohm.
-        if not np.isfinite(V) or abs(V) < 1e-12:
-            return complex('nan')
-        return complex(abs(V) ** 2 / (2.0 * P))
+        return _trapezoid(Evals, ts) * dl
 
     # =========================================================================
     # Optimized basis vector creation

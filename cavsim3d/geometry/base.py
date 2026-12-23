@@ -268,8 +268,14 @@ class BaseGeometry(ABC, pr.Viewable):
         """
         extremes = self.get_extreme_faces(axis)
         if 'min' in extremes and 'max' in extremes:
-            return (extremes['min'][0], extremes['max'][0])
-            
+            lo, hi = extremes['min'][0], extremes['max'][0]
+            if hi - lo > 1e-4:
+                return (lo, hi)
+            # one flat end only, such as a cap: the other end is where the shape ends
+            idx = 'XYZ'.index(axis.upper())
+            low, high = (float(b[idx]) for b in self.geo.bounding_box)
+            return (lo, high) if lo - low < high - lo else (low, lo)
+
         # Fallback to general bounding box
         if self.geo is None:
             return (0.0, 1.0)
