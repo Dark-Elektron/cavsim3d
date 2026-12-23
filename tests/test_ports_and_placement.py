@@ -291,8 +291,180 @@ def test_a_moved_part_stays_moved_when_it_becomes_the_first(built):
     assert (round(lo[0], 4), round(hi[0], 4)) == (0.02, 0.12)
 
 
+def assemble(*parts):
+    """An assembly along z of guides given as (name, length, options of add())."""
+    asm = Assembly(main_axis="Z")
+    for name, length, options in parts:
+        asm.add(name, guide(length), **options)
+    return asm
+
+
+def spans(asm):
+    """{part: (start, end)} along z: as the layout says and, the same, as it is built."""
+    asm.compute_layout()
+    said = {key: tuple(round(bound[2], 5) for bound in entry.placed_bounds)
+            for key, entry in asm._components.items()}
+    asm.build()
+    built = {}
+    for solid in asm.geo.solids:
+        key = solid.name.split("/")[0]
+        assert key not in built, "a part is cut in two"
+        built[key] = tuple(round(bound[2], 5) + 0.0 for bound in solid.bounding_box)
+    assert built == said
+    return said
+
+
+def told(recwarn):
+    said = [str(w.message) for w in recwarn if issubclass(w.category, cavsim3d.CavsimWarning)]
+    recwarn.clear()
+    return said
+
+
+def at(z, **options):
+    return dict(position=(0, 0, z), **options)
+
+
+@pytest.mark.parametrize("z, gap", [(0.06, "10 mm"), (0.0505, "0.5 mm"), (0.2, "150 mm")])
+def test_a_part_stays_at_its_position(z, gap, recwarn):
+    """It was moved to the end of the part before it when that was less than 0.1 m away."""
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, at(z)), ("c", 0.05, {}))
+    assert spans(asm) == {"a": (0, 0.05), "b": (z, round(z + 0.05, 5)),
+                          "c": (round(z + 0.05, 5), round(z + 0.1, 5))}
+    said, = told(recwarn)
+    assert "leave a gap" in said and f"b  {gap} from a" in said and "overlap" not in said
+    assert len(asm.get_external_ports()) == 4 and len(asm.get_interface_ports()) == 1
+
+
+def test_an_overlap_is_kept_and_reported(recwarn):
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, at(0.045)))
+    asm.build()
+    assert size(asm) == (0.1, 0.05, 0.095)
+    said, = told(recwarn)
+    assert "overlap" in said and "b  5 mm into a" in said and "gap" not in said.split("\n")[0]
+    # one inside the other, and beside it: the ends alone do not tell
+    assemble(("a", 0.05, {}), ("b", 0.02, at(0.015))).build()
+    assert "b  20 mm into a" in told(recwarn)[0]
+    assemble(("a", 0.05, {}), ("b", 0.05, dict(position=(0.2, 0, 0.05)))).build()
+    assert "b  100 mm from a" in told(recwarn)[0]
+
+
+def test_rounding_in_a_position_is_closed(recwarn):
+    for z in (0.05, 0.05 + 4e-7, 0.05 - 9e-7):
+        asm = assemble(("a", 0.05, {}), ("b", 0.05, at(z)))
+        assert spans(asm) == {"a": (0, 0.05), "b": (0.05, 0.1)}
+        assert asm.get_interface_ports() == ["port2"]
+    third = 0.1 / 3                                 # each a third of a micrometre off
+    asm = assemble(*((f"p{i}", third, at(round(i * third, 6))) for i in range(8)))
+    asm.build()
+    assert len(asm.get_interface_ports()) == 7 and not told(recwarn)
+
+
+def test_a_gap_asked_for_is_not_reported(recwarn):
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, dict(after=("a", 0.01))), ("c", 0.05, {}))
+    asm.translate("c", (0, 0, 0.02))
+    assert spans(asm) == {"a": (0, 0.05), "b": (0.06, 0.11), "c": (0.13, 0.18)}
+    assert not told(recwarn)
+
+
+def test_parts_join_the_one_placed_by_position(recwarn):
+    # before= a part further along, with another part, or none, in front
+    asm = assemble(("a", 0.05, {}), ("c", 0.05, at(0.11)), ("b", 0.05, dict(before="c")))
+    assert spans(asm) == {"a": (0, 0.05), "b": (0.06, 0.11), "c": (0.11, 0.16)}
+    assert "b  10 mm from a" in told(recwarn)[0]
+    asm = assemble(("c", 0.05, at(0.2)), ("b", 0.03, dict(before=("c", 0.01))),
+                   ("a", 0.05, dict(before="b")), ("d", 0.05, {}))
+    assert spans(asm) == {"a": (0.11, 0.16), "b": (0.16, 0.19), "c": (0.2, 0.25), "d": (0.25, 0.3)}
+    # a position goes before after=, which then only gives the order
+    asm = assemble(("a", 0.05, {}), ("c", 0.05, {}), ("b", 0.05, at(0.3, after="a")))
+    assert asm.keys == ["a", "b", "c"]
+    assert spans(asm) == {"a": (0, 0.05), "b": (0.3, 0.35), "c": (0.35, 0.4)}
+    # the list need not follow the axis
+    told(recwarn)
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, at(0.1)), ("c", 0.05, at(0.05)))
+    assert spans(asm) == {"a": (0, 0.05), "b": (0.1, 0.15), "c": (0.05, 0.1)}
+    assert len(asm.get_external_ports()) == 2 and not told(recwarn)
+
+
+@pytest.mark.parametrize("length", [0.02, 0.03, 0.08])
+def test_a_part_put_between_two_pushes_them_apart(length, recwarn):
+    """Beyond half the length of its neighbour, it was built into that neighbour."""
+    end = round(0.05 + length, 5)
+    want = {"a": (0, 0.05), "c": (0.05, end), "b": (end, round(end + 0.05, 5))}
+    assert spans(assemble(("a", 0.05, {}), ("b", 0.05, dict(after="a")),
+                          ("c", length, dict(after="a")))) == want
+    assert spans(assemble(("a", 0.05, {}), ("b", 0.05, dict(after="a")),
+                          ("c", length, dict(before="b")))) == want
+    assert not told(recwarn)
+
+
+def test_removing_a_part_closes_the_chain(recwarn):
+    asm = assemble(("p", 0.05, at(0.3)), ("x", 0.02, dict(before="p")),
+                   ("m", 0.05, dict(before="p")), ("r", 0.03, dict(after="m")))
+    asm.remove("m")
+    assert spans(asm) == {"x": (0.25, 0.27), "r": (0.27, 0.3), "p": (0.3, 0.35)}
+    asm = chain()
+    asm.build()
+    asm.remove("a")
+    assert spans(asm) == {"b": (0, 0.05)} and not told(recwarn)
+
+
+def test_a_narrow_gap_separates_two_guides():
+    """Faces less than 1 mm apart were one port, whose normal could not be found."""
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, dict(after=("a", 0.0005))))
+    asm.generate_mesh(maxh=0.05)
+    solver = FrequencyDomainSolver(asm)
+    S = np.abs(np.asarray(solver.solve(config=dict(CFG, order=2))["S"]))
+    assert solver.external_ports == ["port1", "port2", "port3", "port4"]
+    np.testing.assert_allclose(S[:, [1, 3], [0, 2]], 1, atol=1e-2)
+    np.testing.assert_allclose(S[:, 2:, :2], 0, atol=1e-6)
+
+
+def test_coupled_parts_stand_end_to_end(recwarn):
+    asm = Assembly(main_axis="Z")
+    asm.add("a", guide())
+    asm.add("b", guide(), position=(0, 0, 0.3))
+    asm.add("c", guide(), after=("b", 0.01))
+    asm.set_mesh_strategy("coupled")
+    assert "3. c  z from 0.1 to 0.15 m" in asm.describe_layout()
+    asm.generate_mesh(maxh=0.05)
+    assert any("The place given for b and c is not used" in said for said in told(recwarn))
+    asm.set_mesh_strategy("glued")
+    assert "3. c  z from 0.36 to 0.41 m" in asm.describe_layout()
+
+
+def test_a_named_port_must_be_at_the_joint(recwarn):
+    assemble(("a", 0.05, {}), ("b", 0.05, dict(after="a", align_port="port2", flip=True))).build()
+    assemble(("a", 0.05, {}), ("b", 0.05, dict(after="a", align_port="port1"))).build()
+    assert not told(recwarn)
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, dict(after="a", align_port="port2")))
+    assert spans(asm) == {"a": (0, 0.05), "b": (0.05, 0.1)}         # b was built into a
+    assert "port2 is not at the end that meets a" in told(recwarn)[0]
+
+
+def test_a_position_is_restored(tmp_path, recwarn):
+    asm = assemble(("a", 0.05, {}), ("b", 0.05, at(0.06)), ("c", 0.03, dict(before="b")))
+    asm.translate("b", (0, 0, 0.04))
+    want = spans(asm)
+    assert want == {"a": (0, 0.05), "c": (0.07, 0.1), "b": (0.1, 0.15)} and told(recwarn)
+    proj = EMProject("p", base_dir=str(tmp_path), overwrite=True)
+    proj.geometry = asm
+    proj.save()
+    again = EMProject("p", base_dir=str(tmp_path)).geometry
+    assert again.geo is not None and not told(recwarn)           # said when it was built
+    again.generate_mesh(maxh=0.05)                               # and for another mesh
+    assert "c  20 mm from a" in told(recwarn)[0]
+    assert sorted(again.mesh.GetMaterials()) == ["a/vacuum", "b/vacuum", "c/vacuum"]
+    again.generate_mesh(maxh=0.04)
+    assert not told(recwarn) and spans(again) == want
+    asm.replace("b", guide(0.02))
+    assert spans(asm) == {"a": (0, 0.05), "c": (0.07, 0.1), "b": (0.1, 0.12)}
+
+
 def test_three_numbers_are_needed():
     asm = chain()
+    with pytest.raises(ValueError, match="three numbers"):
+        asm.add("c", guide(), position=(0, 0.1))
+    assert asm.keys == ["a", "b"]
     for call in (lambda: asm.translate("b", (0.02, 0)), lambda: asm.rotate("b", 90),
                  lambda: asm.rotate("b", (0, 0, 90), center=(0, 0))):
         with pytest.raises(ValueError, match="three numbers"):

@@ -30,6 +30,28 @@ proj.create_primitive("rwg", name="spacer", a=0.1, b=0.05, L=0.02, maxh=0.01, af
 proj.create_primitive("rwg", name="lead", a=0.1, b=0.05, L=0.05, maxh=0.02, before="inlet")
 ```
 
+## Leave a gap or give a part its place
+
+Parts stand end to end. `after=` or `before=` with a length in metres leaves a gap:
+
+```python
+proj.create_primitive("rwg", name="probe", a=0.1, b=0.05, L=0.02, maxh=0.01,
+                      after=("inlet", 0.005))                   # 5 mm behind the inlet
+```
+
+`position=` on the chain itself puts the origin of the part's own coordinates at a point, in
+metres. The part stays there, and the parts added after it follow it:
+
+```python
+asm = proj.geometry                                             # the chain is an Assembly
+asm.add("window", my_window, position=(0, 0, 0.3))
+```
+
+Two parts are connected only where they share a face. Meshing warns if a part placed by
+`position=` overlaps another or leaves a gap, and says how large it is. A difference of up to
+1 µm counts as rounding and is closed. Both are for glued parts: coupled parts always stand end
+to end.
+
 ## Replace a part
 
 Add a part under an existing name; it takes that part's place in the chain:
@@ -44,7 +66,7 @@ replace without asking (in a script).
 ## Remove a part or start again
 
 ```python
-proj.geometry.remove("spacer")                 # the chain is an Assembly
+proj.geometry.remove("spacer")
 proj.create_assembly(force=True)               # empty chain; discards mesh and results
 ```
 

@@ -167,6 +167,12 @@ No version has been released yet. The entries compare with the code published on
   files; it now takes 0.1 s. The joined model of glued parts reduced per domain
   (`proj.fds.foms.roms.concat`) now saves its sweep too.
 
+- A part placed by `Assembly.add(position=...)` stays where it is put. A gap or an overlap
+  of less than 0.1 m (and half the longer part) to the part before it used to be closed
+  without a message, which moved the part. Building now warns about gaps and overlaps, and
+  says how large they are; only a difference of up to 1 µm is closed, as rounding.
+  `after="a"` puts a part end to end with another, and `after=("a", 0.01)` leaves a gap of
+  10 mm. A saved project keeps its mesh and results until it is meshed again.
 - `solve()` raises `TypeError` for an option it does not know, and suggests the closest
   one (`n_port_modes=2` → "did you mean 'nportmodes'?"). Unknown options used to be
   ignored. `fmin`, `fmax` and `nsamples` are checked: finite, `0 < fmin <= fmax`, and
@@ -258,6 +264,11 @@ No version has been released yet. The entries compare with the code published on
 
 ### Fixed
 
+- An assembly was built with overlapping parts, without a message, when a part longer than
+  half its neighbour was put between two others (`after=`, `before=`), or when
+  `align_port=` named the port at the far end of a part. Parts now make room, and building
+  warns if a named port is not at the joint.
+- The end faces of two parts less than 1 mm apart were taken for one port between them.
 - `solve()` returned results of the old geometry or mesh after a change to an existing
   project: another geometry assigned to `proj.geometry`, `geo.generate_mesh()` called
   again, another CAD file, or a part replaced by one with other wall names. It now

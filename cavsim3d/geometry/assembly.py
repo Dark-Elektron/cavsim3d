@@ -8,6 +8,7 @@ from typing import (
     Any, TYPE_CHECKING
 )
 from enum import Enum, auto
+from itertools import combinations
 import json
 import shutil
 from pathlib import Path
@@ -120,8 +121,20 @@ class ComponentEntry:
     original_bounds: Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]] = None
     aligned_port: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
-    explicit_position: bool = False   # add(position=...) given -> layout anchor
+    position: Optional[Tuple[float, float, float]] = None  # add(position=...): it stays there
     offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)   # moved by translate()
+
+    @property
+    def placed_bounds(self) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+        """The bounds in the coordinates of the assembly."""
+        t = self.transform.translation
+        lo, hi = self.original_bounds
+        return tuple(lo[i] + t[i] for i in range(3)), tuple(hi[i] + t[i] for i in range(3))
+
+    def place_at(self, translation) -> None:
+        self.transform = Transform3D(translation=tuple(float(v) for v in translation),
+                                     rotation=self.transform.rotation,
+                                     rotation_center=self.transform.rotation_center)
 
     @property
     def turned(self) -> bool:
@@ -201,11 +214,17 @@ class Connection:
     # coupled (netlist) path joins the ports that face each other along the
     # main axis, whatever their names.
     explicit: bool = False
+    # True when from_key was added with before=to_key: its place follows from that
+    # of to_key.  Otherwise to_key was added after from_key.
+    before: bool = False
 
 
 # Rotation (degrees about x, y, z) that turns a part end-for-end along an axis.
 _FLIP_ROTATION = {'X': (0.0, 180.0, 0.0), 'Y': (0.0, 0.0, 180.0), 'Z': (180.0, 0.0, 0.0)}
 _MESH_STRATEGIES = ('auto', 'glued', 'coupled')
+# Parts this close along the chain (metres) touch. It covers a position given with
+# rounded digits and the accuracy of a CAD file, and is far below any mesh size.
+_TOUCH = 1e-6
 
 
 class Assembly(BaseGeometry):
@@ -259,7 +278,9 @@ class Assembly(BaseGeometry):
         self._base_name_groups: Dict[str, List[str]] = {}  # base_name -> [key1, key2, ...]
         
         self._layout_computed = False
+        self._rows: List[List[int]] = []
         self._is_built = False
+        self._built_silently = False      # on reopening: without a word on how parts fit
 
         # How the parts are meshed: 'auto' glues plain parts into one mesh and
         # couples imported or repeated parts through port modes; 'glued' and
@@ -306,14 +327,17 @@ class Assembly(BaseGeometry):
             folder whose saved results (FOM/ROM) are loaded at concatenation
             time instead of recomputed (netlist reference).
         position : tuple, optional
-            Explicit position (x, y, z)
+            Where the origin of the component's own coordinates goes: (x, y, z) in
+            metres.  It stays there, and building warns if that leaves a gap or an
+            overlap.  Without it the component sits end to end with its neighbour.
         rotation : tuple, optional
             Rotation angles in degrees (rx, ry, rz)
         after : str or (str, float), optional
             Place after this component along main axis (can use base name);
             ``(name, gap)`` leaves a gap in metres between the two
         before : str or (str, float), optional
-            Place before this component along main axis (can use base name)
+            Place before this component along main axis (can use base name);
+            ``(name, gap)`` as for ``after``
         align_port : str, optional
             Port of THIS component that joins the neighbour
         n : int
@@ -342,6 +366,7 @@ class Assembly(BaseGeometry):
         """
         if n < 1:
             raise ValueError("n must be >= 1")
+        place = None if position is None else _three('add(): position', position)
         metadata["n"] = int(n)
         if flip:
             metadata["flip"] = True
@@ -376,19 +401,14 @@ class Assembly(BaseGeometry):
         # resolved at concatenation time.
         self._prepare_component(name, geometry)
 
-        transform = Transform3D(
-            translation=position or (0.0, 0.0, 0.0),
-            rotation=rotation or (0.0, 0.0, 0.0)
-        )
-        
         entry = ComponentEntry(
             geometry=geometry,
             key=key,
             base_name=base_name,
-            transform=transform,
+            transform=Transform3D(rotation=rotation or (0.0, 0.0, 0.0)),
             aligned_port=align_port,
             metadata=metadata,
-            explicit_position=position is not None,
+            position=place,
         )
         
         self._components[key] = entry
@@ -436,6 +456,7 @@ class Assembly(BaseGeometry):
                 to_port=attach_port or 'port1',
                 gap=float(gap),  # distance from.port2 -> to.port1, as for 'after'
                 explicit=explicit,
+                before=True,
             ))
         else:
             self._component_order.append(key)
@@ -603,13 +624,11 @@ class Assembly(BaseGeometry):
             geometry=geometry,
             key=key,
             base_name=old.base_name,
-            transform=Transform3D(translation=old.transform.translation
-                                  if old.explicit_position else old.offset,
-                                  rotation=rotation,
+            transform=Transform3D(rotation=rotation,
                                   rotation_center=old.transform.rotation_center),
             aligned_port=old.aligned_port,
             metadata=metadata,
-            explicit_position=old.explicit_position,
+            position=old.position,
             offset=old.offset,
         )
         self._changed()
@@ -674,6 +693,7 @@ class Assembly(BaseGeometry):
             raise ValueError(f"mesh strategy must be one of {_MESH_STRATEGIES}, "
                              f"got {strategy!r}")
         self.mesh_strategy = strategy
+        self._layout_computed = False            # coupled parts stand end to end
         self._record('set_mesh_strategy', strategy=strategy)
         return self
 
@@ -724,8 +744,7 @@ class Assembly(BaseGeometry):
             elif not placed:
                 where = "after it"
             else:
-                lo = e.original_bounds[0][idx] + e.transform.translation[idx]
-                hi = e.original_bounds[1][idx] + e.transform.translation[idx]
+                lo, hi = (bound[idx] for bound in e.placed_bounds)
                 where = f"{self.main_axis.lower()} from {lo:.4g} to {hi:.4g} m"
             rows.append(pr.Item(f"{i}. {key}{extra}", aside=where))
         return rows
@@ -819,17 +838,9 @@ class Assembly(BaseGeometry):
         entry = self._movable(ref, 'moved')
         offset = _three('translate(): offset', offset)
         entry.offset = tuple(a + b for a, b in zip(entry.offset, offset))
-        self._shift(entry, offset)      # kept where the layout does not place the part
         self._changed()
         self._record('translate', ref=ref, offset=offset)
         return self
-
-    @staticmethod
-    def _shift(entry: ComponentEntry, offset) -> None:
-        t = entry.transform
-        entry.transform = Transform3D(
-            translation=tuple(float(a + b) for a, b in zip(t.translation, offset)),
-            rotation=t.rotation, rotation_center=t.rotation_center)
 
     # =========================================================================
     # Index-based Access
@@ -868,223 +879,104 @@ class Assembly(BaseGeometry):
         return dict(self._components)
 
     # =========================================================================
-    # Layout Computation (unchanged)
+    # Layout Computation
     # =========================================================================
-    
+
     def compute_layout(self) -> 'Assembly':
-        """Compute positions based on connections."""
-        if self._layout_computed:
+        """Place every part.
+
+        A part added with ``position=`` stays there, and the first one sits at its own
+        origin.  The others stand end to end in list order, with the gap asked for:
+        after the part before them, or before the part after them if they hang on one
+        placed further along.  :meth:`translate` moves a part from that place.
+        """
+        if self._layout_computed or not self._components:
             return self
-        
-        if not self._components:
-            self._layout_computed = True
-            return self
-        
-        for entry in self._components.values():
+        order, axis = self._component_order, self._AXIS_IDX[self.main_axis]
+        entries = [self._components[key] for key in order]
+        for entry in entries:
             if not _is_netlist_ref(entry.geometry):
                 entry.original_bounds = entry._compute_bounds()
 
-        # The first component and any explicitly positioned one are anchors.
-        positioned = {self._component_order[0]} | {
-            k for k, e in self._components.items() if e.explicit_position}
+        n = len(entries)
+        positions = [entry.position for entry in entries]
+        offsets = [entry.offset for entry in entries]
+        gaps = [0.0] + [next((c.gap for c in self._connections
+                              if {c.from_key, c.to_key} == {a, b}), 0.0)
+                        for a, b in zip(order, order[1:])]
+        if self.mesh_strategy != 'glued' and self.resolved_mesh_strategy()[0] == 'coupled':
+            # joined port to port, wherever they were to be placed
+            positions, offsets, gaps = [None] * n, [(0.0, 0.0, 0.0)] * n, [0.0] * n
 
-        # Propagate positions through the connections until nothing changes,
-        # in either direction ('after' positions to_key from from_key,
-        # 'before' positions from_key from to_key).
-        pending = list(self._connections)
-        progress = True
-        while pending and progress:
-            progress = False
-            for conn in list(pending):
-                if conn.from_key in positioned and conn.to_key in positioned:
-                    pending.remove(conn)
-                elif conn.from_key in positioned:
-                    self._position_connected(conn)
-                    self._shift(self._components[conn.to_key],
-                                self._components[conn.to_key].offset)
-                    positioned.add(conn.to_key)
-                    pending.remove(conn)
-                    progress = True
-                elif conn.to_key in positioned:
-                    self._position_connected_reverse(conn)
-                    self._shift(self._components[conn.from_key],
-                                self._components[conn.from_key].offset)
-                    positioned.add(conn.from_key)
-                    pending.remove(conn)
-                    progress = True
+        def place(i, other=None):
+            """Part i at its own position, or end to end with the part *other*."""
+            to = list(positions[i] or (0.0, 0.0, 0.0))
+            if other is not None:
+                lo, hi = entries[i].original_bounds
+                lo_other, hi_other = entries[other].placed_bounds
+                to = [(lo_other[k] + hi_other[k]) / 2 - (lo[k] + hi[k]) / 2 for k in range(3)]
+                to[axis] = (hi_other[axis] - lo[axis] + gaps[i] if other < i
+                            else lo_other[axis] - hi[axis] - gaps[other])
+            entries[i].place_at(a + b for a, b in zip(to, offsets[i]))
 
-        # Components without a connection follow their predecessor in the
-        # component order (deterministic -- not an arbitrary set element).
-        for i, key in enumerate(self._component_order):
-            if key not in positioned:
-                if i > 0:
-                    self._position_after(key, self._component_order[i - 1])
-                    self._shift(self._components[key], self._components[key].offset)
-                positioned.add(key)
-        
+        sides = self._neighbours(positions)
+        for i in range(n):
+            if sides[i] == 0:
+                place(i)
+        for i in reversed(range(n)):
+            if sides[i] > 0:
+                place(i, i + 1)
+        for i in range(n):
+            if sides[i] < 0:
+                place(i, i - 1)
+
+        self._rows = []                 # the parts placed one against the other
+        for i in range(n):
+            if i and (sides[i] < 0 or sides[i - 1] > 0):
+                self._rows[-1].append(i)
+            else:
+                self._rows.append([i])
+
+        # Where two rows meet, a difference that is only rounding is closed: the
+        # parts would not become one mesh.
+        spans = [[bound[axis] for bound in entry.placed_bounds] for entry in entries]
+        shift = 0.0
+        for row, following in zip(self._rows, self._rows[1:]):
+            gap = spans[following[0]][0] - spans[row[-1]][1]
+            shift = shift - gap if abs(gap) <= _TOUCH else 0.0
+            if shift:
+                for i in following:
+                    to = list(entries[i].transform.translation)
+                    to[axis] += shift
+                    entries[i].place_at(to)
+
         self._layout_computed = True
         return self
-    
-    def _get_port_position(
-        self, 
-        entry: ComponentEntry, 
-        port_name: str
-    ) -> Optional[Tuple[float, float, float]]:
-        """Get port position in local coordinates using physical bounds."""
-        # Refresh physical bounds for better precision if possible
-        part = entry.as_placed()
-        if (not isinstance(part, Assembly)
-                and getattr(part, 'geo', None) is not None):
-            z_min, z_max = part.get_physical_bounds('Z')
-            x_min, x_max = part.get_physical_bounds('X')
-            y_min, y_max = part.get_physical_bounds('Y')
-            pmin = (x_min, y_min, z_min)
-            pmax = (x_max, y_max, z_max)
-        else:
-            if entry.original_bounds is None:
-                return None
-            pmin, pmax = entry.original_bounds
-        
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        center = [(pmin[i] + pmax[i]) / 2 for i in range(3)]
-        
-        if 'port1' in port_name.lower() or 'min' in port_name.lower():
-            center[axis_idx] = pmin[axis_idx]
-        elif 'port2' in port_name.lower() or 'max' in port_name.lower():
-            center[axis_idx] = pmax[axis_idx]
-        
-        return tuple(center)
-    
-    def _position_connected(self, conn: Connection) -> None:
-        """Position component based on port connection."""
-        from_entry = self._components[conn.from_key]
-        to_entry = self._components[conn.to_key]
-        
-        from_port_pos = self._get_port_position(from_entry, conn.from_port)
-        to_port_pos = self._get_port_position(to_entry, conn.to_port)
-        
-        if from_port_pos is None or to_port_pos is None:
-            self._position_after(conn.to_key, conn.from_key)
-            return
-        
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        
-        from_world = tuple(
-            from_port_pos[i] + from_entry.transform.translation[i]
-            for i in range(3)
-        )
-        
-        translation = [0.0, 0.0, 0.0]
-        
-        for i in range(3):
-            if i == axis_idx:
-                translation[i] = from_world[i] - to_port_pos[i] + conn.gap
-            else:
-                from_center = (from_entry.original_bounds[0][i] + 
-                             from_entry.original_bounds[1][i]) / 2
-                to_center = (to_entry.original_bounds[0][i] + 
-                           to_entry.original_bounds[1][i]) / 2
-                translation[i] = (from_center + from_entry.transform.translation[i] 
-                                 - to_center)
-        
-        to_entry.transform = Transform3D(
-            translation=tuple(translation),
-            rotation=to_entry.transform.rotation,
-            rotation_center=to_entry.transform.rotation_center
-        )
-    
-    def _position_connected_reverse(self, conn: Connection) -> None:
-        """Position ``conn.from_key`` so its port meets the placed ``conn.to_key``."""
-        from_entry = self._components[conn.from_key]
-        to_entry = self._components[conn.to_key]
 
-        from_port_pos = self._get_port_position(from_entry, conn.from_port)
-        to_port_pos = self._get_port_position(to_entry, conn.to_port)
-        if from_port_pos is None or to_port_pos is None:
-            self._position_before(conn.from_key, conn.to_key, conn.gap)
-            return
+    def _neighbours(self, positions) -> List[int]:
+        """Which part each one is placed against, in list order: -1 the one before it,
+        +1 the one after it, 0 none, as it has a place of its own."""
+        index = {key: i for i, key in enumerate(self._component_order)}
+        named = {}                      # part -> the one its after= or before= names
+        for c in self._connections:
+            part, other = (c.from_key, c.to_key) if c.before else (c.to_key, c.from_key)
+            named[index[part]] = index[other]
 
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        translation = [0.0, 0.0, 0.0]
-        for i in range(3):
-            if i == axis_idx:
-                to_world = to_port_pos[i] + to_entry.transform.translation[i]
-                translation[i] = to_world - from_port_pos[i] - conn.gap
-            else:
-                to_center = (to_entry.original_bounds[0][i]
-                             + to_entry.original_bounds[1][i]) / 2
-                from_center = (from_entry.original_bounds[0][i]
-                               + from_entry.original_bounds[1][i]) / 2
-                translation[i] = (to_center + to_entry.transform.translation[i]
-                                  - from_center)
+        def anchor(i):
+            """The part placed by position= that part i hangs on, if any."""
+            while positions[i] is None and i in named:
+                i = named[i]
+            return None if positions[i] is None else i
 
-        from_entry.transform = Transform3D(
-            translation=tuple(translation),
-            rotation=from_entry.transform.rotation,
-            rotation_center=from_entry.transform.rotation_center
-        )
-
-    def _position_after(self, key: str, after_key: str, gap: float = 0.0) -> None:
-        """Position component after another along main axis using bounding boxes."""
-        entry = self._components[key]
-        after_entry = self._components[after_key]
-        
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        
-        # World max of previous component
-        pmin_after, pmax_after = after_entry.original_bounds
-        world_max_after = pmax_after[axis_idx] + after_entry.transform.translation[axis_idx]
-        
-        # Local min of current component
-        pmin_self, pmax_self = entry.original_bounds
-        local_min_self = pmin_self[axis_idx]
-        
-        translation = [0.0, 0.0, 0.0]
-        
-        for i in range(3):
-            if i == axis_idx:
-                translation[i] = world_max_after - local_min_self + gap
-            else:
-                after_center = (pmin_after[i] + pmax_after[i]) / 2 + after_entry.transform.translation[i]
-                self_center = (pmin_self[i] + pmax_self[i]) / 2
-                translation[i] = after_center - self_center
-        
-        entry.transform = Transform3D(
-            translation=tuple(translation),
-            rotation=entry.transform.rotation,
-            rotation_center=entry.transform.rotation_center
-        )
-
-    def _position_before(self, key: str, before_key: str, gap: float = 0.0) -> None:
-        """Position component before another along main axis using bounding boxes."""
-        entry = self._components[key]
-        before_entry = self._components[before_key]
-        
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        
-        # World min of next component
-        pmin_before, pmax_before = before_entry.original_bounds
-        world_min_before = pmin_before[axis_idx] + before_entry.transform.translation[axis_idx]
-        
-        # Local max of current component
-        pmin_self, pmax_self = entry.original_bounds
-        local_max_self = pmax_self[axis_idx]
-        
-        translation = [0.0, 0.0, 0.0]
-        
-        for i in range(3):
-            if i == axis_idx:
-                translation[i] = world_min_before - local_max_self - gap
-            else:
-                before_center = (pmin_before[i] + pmax_before[i]) / 2 + before_entry.transform.translation[i]
-                self_center = (pmin_self[i] + pmax_self[i]) / 2
-                translation[i] = before_center - self_center
-        
-        entry.transform = Transform3D(
-            translation=tuple(translation),
-            rotation=entry.transform.rotation,
-            rotation_center=entry.transform.rotation_center
-        )
+        anchors = [anchor(i) for i in range(len(index))]
+        for i, j in enumerate(anchors):
+            if j is not None and j > i:                     # what stands between hangs on it too
+                anchors[i:j] = [j if a is None else a for a in anchors[i:j]]
+        sides = [0 if j == i else 1 if j is not None and j > i else -1
+                 for i, j in enumerate(anchors)]
+        if anchors[0] is None:
+            sides[0] = 0
+        return sides
 
     # =========================================================================
     # Build - Multi-solid Assembly
@@ -1110,11 +1002,7 @@ class Assembly(BaseGeometry):
                 entry.geometry.build()
 
         self.compute_layout()
-        
-        # NEW: Snap interfaces to compensate for CAD inaccuracies
-        self._snap_interfaces()
-        
-        shapes = []
+
         # Collect transformed shapes.
         #
         # Each component's solids keep the material names they were assigned
@@ -1134,6 +1022,10 @@ class Assembly(BaseGeometry):
             shapes.append(shape)
             shape_keys.append(key)
 
+        report = not getattr(self, '_replaying', False)
+        if report:
+            self._report_unmet_ports(shapes)
+
         # Create multi-solid compound
         if len(shapes) == 1:
             self.geo = shapes[0]
@@ -1145,9 +1037,79 @@ class Assembly(BaseGeometry):
         # Name solids and setup boundaries
         self._name_solids(shape_keys)
         self._setup_boundaries()
-        
+        if report and len(self._rows) > 1:
+            self._report_misfits(shapes)
+
         self._is_built = True
+        self._built_silently = not report
         self._record('build')
+
+    def _report_unmet_ports(self, shapes) -> None:
+        """Warn where a port named with align_port= or attach_port= is not at the end
+        that meets the neighbour: glued parts are placed end to end, as they are drawn."""
+        axis, unmet = self._AXIS_IDX[self.main_axis], []
+        for c in self._connections:
+            ends = (c.from_key, c.from_port, 1, c.to_key), (c.to_key, c.to_port, 0, c.from_key)
+            for key, port, end, other in ends if c.explicit else ():
+                at = self._components[key].placed_bounds[end][axis]
+                faces = shapes[self._component_order.index(key)].faces
+                if not any(f.name == port and abs(f.center[axis] - at) <= _TOUCH for f in faces):
+                    unmet.append(pr.Item(key, aside=f"{port} is not at the end that meets {other}"))
+        if unmet:
+            pr.warning("Parts are not joined at the ports named for them", items=unmet,
+                       note="Glued parts stand end to end, as they are drawn.",
+                       hint="`flip=True` turns a part end for end.")
+
+    def _report_misfits(self, shapes) -> None:
+        """Warn where parts placed by position= overlap, or stand apart from the rest."""
+        order, axis = self._component_order, self._AXIS_IDX[self.main_axis]
+        boxes = [shape.bounding_box for shape in shapes]
+        row_of = [r for r, row in enumerate(self._rows) for _ in row]
+        piece = list(row_of)                        # parts of one number hold together
+
+        def join(i, j):
+            old, new = piece[j], piece[i]
+            piece[:] = [new if p == old else p for p in piece]
+
+        def apart(i, j):
+            """How far two parts are apart along x, y and z (< 0: their boxes overlap)."""
+            (lo, hi), (lo2, hi2) = boxes[i], boxes[j]         # each 1e-7 m too wide all round
+            return [max(lo2[k] - hi[k], lo[k] - hi2[k]) + 2e-7 for k in range(3)]
+
+        def mm(length):
+            return f"{pr.format_number(float(f'{length * 1e3:.3g}'))} mm"
+
+        items, headline, note = [], [], []
+        for i, j in combinations(range(len(order)), 2):
+            if row_of[i] != row_of[j] and max(apart(i, j)) < -_TOUCH:
+                common = shapes[i].Move((0, 0, 0)) * shapes[j].Move((0, 0, 0))
+                if len(common.solids):
+                    lo, hi = common.bounding_box
+                    items.append(pr.Item(order[j], aside=f"{mm(hi[axis] - lo[axis])} into {order[i]}"))
+                    join(i, j)
+        if items:
+            headline.append("overlap")
+            note.append("The volume that two parts share is meshed once, as part of one of them.")
+
+        owner = {}
+        for solid in self.geo.solids:
+            part = next(i for i, key in enumerate(order) if solid.name.startswith(f'{key}/'))
+            for face in solid.faces:
+                join(owner.setdefault(face, part), part)
+        loose = sorted(set(piece) - {piece[0]})
+        for p in loose:
+            gap, i, j = min((sum(max(d, 0.0) ** 2 for d in apart(i, j)) ** 0.5, i, j)
+                            for i in range(len(order)) for j in range(len(order))
+                            if piece[i] == p != piece[j])
+            items.append(pr.Item(order[i], aside=f"{mm(gap)} from {order[j]}"))
+        if loose:
+            headline.append("leave a gap")
+            note.append("Parts are connected only where they share a face.")
+        if items:
+            pr.warning(f"Parts placed by `position=` {' and '.join(headline)}", items=items,
+                       context=f"main axis {self.main_axis}", note=' '.join(note),
+                       hint="Give `after=` in place of `position=` to put a part end to end with "
+                            "another, or `after=(name, gap)` for a gap in metres.")
 
     def generate_mesh(self, maxh=None, curve_order: int = 3, curvaturesafety: float = 2.0) -> Mesh:
         """
@@ -1163,13 +1125,16 @@ class Assembly(BaseGeometry):
                       note=layout.note)
         strategy, _ = self.resolved_mesh_strategy()
         if strategy == 'coupled':
-            moved = [e.key for e in self._components.values()
-                     if any(e.offset) or (e.turned and not e.metadata.get('flip'))]
+            spaced = {c.from_key if c.before else c.to_key for c in self._connections if c.gap}
+            moved = [key for key, e in self._components.items()
+                     if e.position is not None or any(e.offset) or key in spaced
+                     or (e.turned and not e.metadata.get('flip'))]
             if moved:
-                pr.warning(f"The rotation or translation of {pr.listed(moved)} is not used",
-                           note="These parts are coupled through their port modes, which "
-                                "decide where they sit.",
-                           hint="`asm.set_mesh_strategy('glued')` meshes the parts as placed.")
+                pr.warning(f"The place given for {pr.listed(moved)} is not used",
+                           note="These parts are coupled through their port modes: they stand "
+                                "end to end, as they were solved.",
+                           hint="`asm.set_mesh_strategy('glued')` meshes the parts as placed, if "
+                                "each is geometry and used once.")
             seen = set()
             for entry in self._components.values():
                 part = entry.geometry
@@ -1184,9 +1149,11 @@ class Assembly(BaseGeometry):
                          curvaturesafety=curvaturesafety)
             return None
 
-        if self.geo is None:
+        given_place = len(self._rows) > 1 or any(c.explicit for c in self._connections)
+        if self.geo is None or (given_place and self._built_silently
+                                and not getattr(self, '_replaying', False)):
             self.build()
-            
+
         # Apply per-component maxh if available
         solids = list(self.geo.solids)
         if len(solids) == len(self._component_order):
@@ -1334,65 +1301,6 @@ class Assembly(BaseGeometry):
                 'mesh_materials': self._domain_materials[key],
             }
 
-    def _snap_interfaces(self, tolerance: float = 1e-1) -> None: # 0.1 meter = 10cm tolerance (very aggressive)
-        """
-        Perform a bit-perfect alignment pass to snap faces together.
-        """
-        if not self._component_order or len(self._component_order) < 2:
-            return
-            
-        axis_idx = self._AXIS_IDX[self.main_axis]
-        
-        # We follow the component order and snap each to its predecessor
-        for i in range(1, len(self._component_order)):
-            to_key = self._component_order[i]
-            from_key = self._component_order[i-1]
-            
-            from_entry = self._components[from_key]
-            to_entry = self._components[to_key]
-            
-            if (getattr(from_entry.geometry, 'geo', None) is None
-                    or getattr(to_entry.geometry, 'geo', None) is None):
-                continue
-                
-            # Get BIT-PRECISE physical extremes from extreme faces
-            from_part, to_part = from_entry.as_placed(), to_entry.as_placed()
-            from_extremes = from_part.get_extreme_faces(self.main_axis)
-            to_extremes = to_part.get_extreme_faces(self.main_axis)
-            
-            if 'max' not in from_extremes or 'min' not in to_extremes:
-                # Fallback to physical bounds if no extreme face identified
-                _, pmax_from = from_part.get_physical_bounds(self.main_axis)
-                pmin_to, _ = to_part.get_physical_bounds(self.main_axis)
-            else:
-                pmax_from = from_extremes['max'][0]
-                pmin_to = to_extremes['min'][0]
-                
-            world_max_from = pmax_from + from_entry.transform.translation[axis_idx]
-            world_min_to = pmin_to + to_entry.transform.translation[axis_idx]
-            
-            # Snap to the gap the user asked for (0 unless add(after=(ref, gap)) or
-            # translate() along the axis), so only CAD inaccuracies are removed, not
-            # intended spacing.
-            intended = to_entry.offset[axis_idx] + next(
-                (c.gap for c in self._connections
-                 if {c.from_key, c.to_key} == {from_key, to_key}), 0.0)
-            gap = world_min_to - world_max_from - intended
-            
-            # SNAP SAFETY: If the gap is massive, something is wrong with face detection
-            # We don't want to fly components across the world.
-            # Usually a gap should be < 10% of component size for snapping.
-            comp_size = max(from_entry.size[axis_idx], to_entry.size[axis_idx])
-            if abs(gap) > comp_size * 0.5:
-                continue
-            
-            # Snap them if they are reasonably close
-            if abs(gap) < tolerance:
-                trans = list(to_entry.transform.translation)
-                trans[axis_idx] -= gap
-                to_entry.transform.translation = tuple(trans)
-                self._layout_computed = True
-    
     def define_ports(self, **sides) -> 'Assembly':
         """Not for an assembly: its ports are those of its parts."""
         raise TypeError("The ports of an assembly are those of its parts: call "
@@ -1411,7 +1319,7 @@ class Assembly(BaseGeometry):
             return
         
         axis_idx = self._AXIS_IDX[self.main_axis]
-        tolerance = 1e-3 # 1mm grouping tolerance for ports
+        tolerance = 1e-3 # 1mm grouping tolerance for ports, across the main axis
         
         # Step 1: Classify faces, preserving component port / interface names
         self._name_all_faces_wall()
@@ -1458,7 +1366,7 @@ class Assembly(BaseGeometry):
             for group in port_groups:
                 gc = group['center']
                 dist = sum((gc[j] - center[j]) ** 2 for j in range(3)) ** 0.5
-                if dist < tolerance:
+                if dist < tolerance and abs(gc[axis_idx] - center[axis_idx]) <= _TOUCH:
                     group['faces'].append(face)
                     matched = True
                     break
@@ -1486,7 +1394,7 @@ class Assembly(BaseGeometry):
             
             # Find which components connect at this port
             connected_components = self._find_components_at_position(
-                group['position'], tolerance
+                group['position'], _TOUCH
             )
             
             self._port_info[port_name] = {
@@ -1828,20 +1736,9 @@ class Assembly(BaseGeometry):
         """Get bounding box of entire assembly."""
         if not self._components:
             return ((0, 0, 0), (0, 0, 0))
-        
-        all_min = [float('inf')] * 3
-        all_max = [float('-inf')] * 3
-        
-        for key in self._components:
-            entry = self._components[key]
-            pmin, pmax = entry.original_bounds or ((0, 0, 0), (1, 1, 1))
-            t = entry.transform.translation
-            
-            for i in range(3):
-                all_min[i] = min(all_min[i], pmin[i] + t[i])
-                all_max[i] = max(all_max[i], pmax[i] + t[i])
-        
-        return tuple(all_min), tuple(all_max)
+        self.compute_layout()
+        lows, highs = zip(*(entry.placed_bounds for entry in self._components.values()))
+        return tuple(map(min, zip(*lows))), tuple(map(max, zip(*highs)))
 
     def summary(self) -> Dict[str, Any]:
         """Get assembly summary information."""

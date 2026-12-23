@@ -233,6 +233,16 @@ proj_m.generate_mesh(maxh=0.03)
 res_m = proj_m.fds.solve(config=dict(FOM_CFG, per_domain=False))
 print(f"   offset joint: |S11| = {abs(res_m['S'][-1, 0, 0]):.3f}")
 
+# Parts stand end to end.  after=(name, gap) or before=(name, gap) leaves a gap (metres), and
+# position= puts the origin of a part's own coordinates at a point, where it stays.  Parts are
+# connected only where they share a face: meshing warns if a position leaves a gap or an
+# overlap (a difference of up to 1 um is closed, as rounding).
+proj_m.geometry.translate('right', (-0.01, 0, 0))    # back in line
+proj_m.geometry.add('end', RectangularWaveguide(a=0.1, L=0.05, maxh=0.05), position=(0, 0, 0.1))
+proj_m.generate_mesh(maxh=0.03)
+print("   three parts in line:",             # port_map(): the ports the next solve will use
+      ", ".join(f"{row['port']} {row['role']}" for row in proj_m.fds.port_map()))
+
 
 # --------------------------------------------------------------------------- #
 # 1d. BODIES OF REVOLUTION:  the cavsim2d models, revolved about Z             #
