@@ -31,8 +31,7 @@ Missing keys keep their defaults.
 
 ## Assign materials to the solids of a CAD model
 
-Name the solids as the STEP file labels them. The importer prints the labels it found
-(`STEP solids found: ...`); `geo.solid_labels` lists them again:
+Name the solids as the STEP file labels them. `geo.solid_labels` lists the labels:
 
 ```python
 geo = proj.import_geometry("line.step", name="line", unit="mm", auto_build=False)
@@ -76,7 +75,9 @@ print(guide.get_material("vacuum"))
 ## Change a material after solving
 
 Call `set_materials` again and solve with the same request. `solve()` detects the change
-and recomputes (see [How to control recomputation](rerun_and_resume.md)).
+and recomputes (see [How to control recomputation](rerun_and_resume.md)). Until then
+`proj.fds.get_resonant_frequencies()` and the eigenmode plots raise an error. If you only need
+the resonances, `proj.fds.assemble_matrices()` is enough; it drops the stored results.
 
 ## Troubleshooting
 

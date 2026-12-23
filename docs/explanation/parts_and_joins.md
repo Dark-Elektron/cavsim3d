@@ -33,6 +33,11 @@ where parts touch, and those faces become internal ports. This is the strategy f
 geometry parts that each appear once. The model can then be solved in one piece, or per
 part and joined (see [How a model is solved in pieces](architecture.md)).
 
+The cross-section may change where two glued parts meet. Only the face they share is a port
+between them; the rest of the wider end face is a conducting wall. Close to such a step the
+field is a sum of many port modes, most of them evanescent, so a join at the step itself needs
+more modes than those that propagate.
+
 **Coupled.** Each unique part is meshed and solved on its own, as if it were a project of
 its own, and the copies are joined afterwards through the modes of the ports that face each
 other along the axis. This is the strategy as soon as a part is repeated (`n=` > 1) or
@@ -41,9 +46,13 @@ copies, and an imported part keeps the mesh it was solved on. Because coupled pa
 nothing but port modes, they are joined through the ports that face each other along the
 axis, not by port name.
 
-The mesh summary names the strategy and the reason; `asm.set_mesh_strategy("glued")` or
+The layout printed when meshing names the strategy and the reason; `asm.set_mesh_strategy("glued")` or
 `"coupled"` overrides it. `flip=True`, which turns a part end for end, is available for
 glued parts only: a coupled part must be solved in the orientation it is used.
+
+**An assembly as a part.** A part can itself be an `Assembly`. The chain treats it as one
+domain, and the faces between its own parts are not ports of the chain. In a coupled chain it
+is meshed and solved in one piece like any other part, once for all its copies.
 
 ## Imported projects: reference or copy
 
@@ -69,8 +78,11 @@ the plan, a full-order recompute of an imported part needs `rerun=True`.
 Compatibility at a join is a checked condition, not a matter of where the parts came from:
 
 - **Port-mode counts** must match on the two faces of a join, or joining raises an error.
+- **Cross-sections** of coupled parts must be the same, or joining raises an error. The port
+  modes alone do not show a difference: the TE10 mode of a rectangular guide has the same
+  cutoff whatever the height of the guide.
 - **Mode fingerprints** must correspond one to one: mode type, indices, cutoff wavenumber
-  (so the cross-section dimensions) and polarisation. A mismatch raises an error.
+  and polarisation. A mismatch raises an error.
 - **Propagating modes**: if a join carries fewer modes than propagate below the top of the
   band, joining warns and names the port and the count needed, since the modes left out
   are reflected at the join.

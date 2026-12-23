@@ -32,6 +32,8 @@ from typing import Optional
 
 import numpy as np
 
+from cavsim3d.utils.io_utils import as_saved, compute_file_hash, strip_keys
+
 FOM_MATS = ("K", "M", "B", "C", "D")   # C, D only exist for lossy sections
 ROM_MATS = ("A_r", "B_r", "W", "Q_L_inv", "C_r", "D_r")
 RESULT_DIRS = ("s", "z", "eigenmodes", "snapshots")
@@ -46,6 +48,10 @@ SECTION_CFG_KEYS = ("fmin", "fmax", "nsamples", "order", "nedelec", "nportmodes"
                     "mode_source", "mode_source_internal", "impedance_reference",
                     "qtem_ports", "qtem_conductor_bbnd", "qtem_voltage_path",
                     "store_snapshots")
+# What an option that is left out stands for: writing it out is the same request
+SECTION_CFG_DEFAULTS = {"order": 3, "nedelec": "first", "nportmodes": 1,
+                        "mode_source": "analytic", "mode_source_internal": "analytic",
+                        "impedance_reference": "line", "store_snapshots": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -478,21 +484,22 @@ def _source_domain(fom_dir: Path) -> str:
 # --------------------------------------------------------------------------- #
 # Live sections: record, reuse, reduce from the staged files
 # --------------------------------------------------------------------------- #
-def _jsonable(value):
-    """``value`` as plain JSON types (numpy scalars and tuples converted)."""
-    return json.loads(json.dumps(
-        value, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
-
-
 def section_config(cfg: dict) -> dict:
     """The part of a solve config that decides a section's full-order results."""
-    return _jsonable({k: cfg.get(k) for k in SECTION_CFG_KEYS})
+    return as_saved({k: cfg.get(k) for k in SECTION_CFG_KEYS})
+
+
+def same_section_config(a: Optional[dict], b: Optional[dict]) -> bool:
+    """True if two :func:`section_config` records ask for the same results."""
+    def complete(cfg):
+        return {k: SECTION_CFG_DEFAULTS.get(k) if v is None else v
+                for k, v in (cfg or {}).items()}
+    return complete(a) == complete(b)
 
 
 def geometry_signature(geometry) -> str:
     """Hash of how a part is built: its operation history and its CAD file."""
-    from cavsim3d.utils.io_utils import compute_file_hash, strip_keys
-    history = strip_keys(_jsonable(geometry.get_history()), {"timestamp", "curve_order_reached"})
+    history = strip_keys(as_saved(geometry.get_history()), {"timestamp", "curve_order_reached"})
     h = hashlib.sha1(json.dumps(history, sort_keys=True).encode())
     fp = getattr(geometry, "filepath", None)
     if fp and Path(str(fp)).is_file():
@@ -532,7 +539,7 @@ def write_sections(project_root: Path, config: dict, sections: dict) -> None:
         if f.exists():
             f.unlink()
         return
-    payload = json.dumps(_jsonable({"config": config, "sections": sections}), indent=2)
+    payload = json.dumps(as_saved({"config": config, "sections": sections}), indent=2)
     with open(f, "w") as fh:
         fh.write(payload)
 
@@ -572,7 +579,7 @@ def section_record(fds) -> dict:
         template["band"] = band
     fom = fds.fom
     beam = fds.beam_setup
-    return _jsonable({
+    return as_saved({
         "fom": {"domain": fom.domain, "ports": list(fom.ports),
                 "n_ports": int(fom.n_ports),
                 "n_modes_per_port": int(fom._n_modes_per_port or 1),
@@ -616,7 +623,7 @@ def reduce_staged_section(project_root: Path, domain: str, template: dict,
                 "with store_snapshots=True.")
         snapshots = H5Serializer.load_dataset(fh["field_snapshots"])
     # with a beam: one basis for the port and the beam columns
-    # (docs/theory/beam_reduction.md §10.3)
+    # (docs/theory/beam_reduction.md §12.3)
     from cavsim3d.rom import beam_reduction as brom
     beam_in = brom.staged_beam_inputs(foms, domain)
     n_snapshots = int(np.shape(snapshots)[1])

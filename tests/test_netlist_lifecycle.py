@@ -108,7 +108,8 @@ def test_the_joined_model_says_where_each_port_comes_from(tmp_path, scratch_dir,
         {"port": "port1", "part": "sec_1", "part_port": "port1", "modes": 1},
         {"port": "port2", "part": "sec_2", "part_port": "port2", "modes": 1}]
     concat.print_port_map()
-    assert "port2   sec_2           port2     1" in capsys.readouterr().out
+    rows = [line.split() for line in capsys.readouterr().out.splitlines()]
+    assert ["port2", "sec_2", "its", "port2", "·", "1", "port", "mode"] in rows
 
 
 def test_every_eigen_method_of_a_joined_model_counts_the_same_modes(tmp_path, scratch_dir):

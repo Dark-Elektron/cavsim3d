@@ -22,7 +22,7 @@ Comprehensive tutorials and API documentation are available at:
 ## 📦 Installation
 ### Prerequisites
 
-- Python 3.9-3.13
+- Python 3.10-3.13
 - Conda (for `pythonocc-core`, which is published on conda-forge only; `pythreejs` serves its notebook viewer)
 
 Create an environment, then install `cavsim3d` from source:
@@ -81,6 +81,19 @@ roms = proj.fds.foms.reduce(tol=1e-6)
 concat = roms.concatenate()
 concat_result = concat.solve(fmin=1.0, fmax=3.0, nsamples=1000)
 ```
+
+Each stage reports itself in one line when it is done, and shows a live progress line while it runs:
+
+```text
+● Reduction cwg_concat_example · 2 domains · 9,106 unknowns reduced to 72 ·
+  tol 1e-06 · 1.3 s
+● Joining cwg_concat_example · 2 parts · 1 join · 6 port modes ·
+  72 unknowns coupled to 69 · 0.0 s
+● Joined sweep cwg_concat_example · 1,000 frequencies, 1 to 3 GHz · 6 port modes ·
+  69 unknowns · 0.6 s
+```
+
+`print(concat)`, or `concat` at the end of a notebook cell, shows what the object holds and what to call next. `cavsim3d.set_output(progress=False)` turns the progress lines off.
 
 ### 4. Validation
 Compare with the analytical solution for the whole 200 mm guide: magnitude (dB) and phase of S11 and S21.

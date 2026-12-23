@@ -18,7 +18,6 @@ import json
 import pickle
 import unittest.mock as mock
 import warnings
-from pathlib import Path
 import h5py
 import numpy as np
 import pytest
@@ -310,12 +309,6 @@ class TestEMProject:
             _solver_ref=fds
         )
 
-        def mock_save_eigenmodes(path, **kwargs):
-            path = Path(path)
-            path.mkdir(parents=True, exist_ok=True)
-            (path / "eigenmodes.h5").touch()
-
-        fds.save_eigenmodes.side_effect = mock_save_eigenmodes
         fds.calculate_resonant_modes.return_value = (np.array([1.0, 2.0]), np.zeros((10, 2)))
         fds._init_eigen_cache = mock.MagicMock()
         # Prevent hasattr from returning True for cache dicts on the spec mock
@@ -527,7 +520,7 @@ class TestGeometryLinking:
 # ===========================================================================
 
 class TestRerunProtection:
-    def test_solve_returns_cached_when_results_exist(self):
+    def test_solve_returns_cached_when_results_exist(self, capsys):
         geom = mock.MagicMock()
         geom.mesh = DummyMesh()
         geom.bc = None
@@ -538,12 +531,9 @@ class TestRerunProtection:
         fds._ports = ['P1', 'P2']
         fds._n_ports = 2
         with mock.patch.object(fds, '_build_results_dict', return_value={}):
-            with mock.patch('cavsim3d.utils.printing.milestone') as mock_milestone:
-                fds.solve(1, 2, 5)
-                # Should log a cached-results message via pr.milestone
-                milestone_calls = [str(c) for c in mock_milestone.call_args_list]
-                assert any('cached' in m.lower() or 'rerun' in m.lower() for m in milestone_calls), \
-                    f"Expected cached-results milestone message, got: {milestone_calls}"
+            fds.solve(1, 2, 5)
+        out = capsys.readouterr().out
+        assert 'stored results' in out and 'rerun=True solves again' in out
 
     def test_solve_proceeds_with_rerun_flag(self):
         geom = mock.MagicMock()
@@ -556,14 +546,13 @@ class TestRerunProtection:
 
         with mock.patch.object(fds, '_ensure_matrices_assembled'):
             with mock.patch.object(fds, '_clear_results'):
-                with mock.patch.object(fds, '_print_solve_config'):
-                    with mock.patch.object(fds, '_solve_global_coupled'):
-                        with mock.patch.object(fds, '_compute_s_from_z'):
-                            with mock.patch.object(fds, '_invalidate_cache'):
-                                with mock.patch.object(fds, '_build_results_dict', return_value={}):
-                                    with warnings.catch_warnings():
-                                        warnings.simplefilter("error")
-                                        fds.solve(1, 2, 5, rerun=True)
+                with mock.patch.object(fds, '_solve_global_coupled'):
+                    with mock.patch.object(fds, '_compute_s_from_z'):
+                        with mock.patch.object(fds, '_invalidate_cache'):
+                            with mock.patch.object(fds, '_build_results_dict', return_value={}):
+                                with warnings.catch_warnings():
+                                    warnings.simplefilter("error")
+                                    fds.solve(1, 2, 5, rerun=True)
 
     def test_solve_no_warn_when_no_results(self):
         geom = mock.MagicMock()
@@ -574,14 +563,13 @@ class TestRerunProtection:
 
         with mock.patch.object(fds, '_ensure_matrices_assembled'):
             with mock.patch.object(fds, '_clear_results'):
-                with mock.patch.object(fds, '_print_solve_config'):
-                    with mock.patch.object(fds, '_solve_global_coupled'):
-                        with mock.patch.object(fds, '_compute_s_from_z'):
-                            with mock.patch.object(fds, '_invalidate_cache'):
-                                with mock.patch.object(fds, '_build_results_dict', return_value={}):
-                                    with warnings.catch_warnings():
-                                        warnings.simplefilter("error")
-                                        fds.solve(1, 2, 5)
+                with mock.patch.object(fds, '_solve_global_coupled'):
+                    with mock.patch.object(fds, '_compute_s_from_z'):
+                        with mock.patch.object(fds, '_invalidate_cache'):
+                            with mock.patch.object(fds, '_build_results_dict', return_value={}):
+                                with warnings.catch_warnings():
+                                    warnings.simplefilter("error")
+                                    fds.solve(1, 2, 5)
 
 
 # ===========================================================================
@@ -599,12 +587,11 @@ class TestSolverHistory:
 
         with mock.patch.object(fds, '_ensure_matrices_assembled'):
             with mock.patch.object(fds, '_clear_results'):
-                with mock.patch.object(fds, '_print_solve_config'):
-                    with mock.patch.object(fds, '_solve_global_coupled'):
-                        with mock.patch.object(fds, '_compute_s_from_z'):
-                            with mock.patch.object(fds, '_invalidate_cache'):
-                                with mock.patch.object(fds, '_build_results_dict', return_value={}):
-                                    fds.solve(1.5, 3.0, 50)
+                with mock.patch.object(fds, '_solve_global_coupled'):
+                    with mock.patch.object(fds, '_compute_s_from_z'):
+                        with mock.patch.object(fds, '_invalidate_cache'):
+                            with mock.patch.object(fds, '_build_results_dict', return_value={}):
+                                fds.solve(1.5, 3.0, 50)
 
         assert len(fds._solver_history) == 1
         entry = fds._solver_history[0]

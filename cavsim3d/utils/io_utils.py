@@ -1,9 +1,14 @@
 
 import sys
-import os
 import hashlib
+import json
 from typing import Optional
+
+import numpy as np
 from IPython import get_ipython
+
+import cavsim3d.utils.printing as pr
+import cavsim3d.utils.progress as live
 
 
 
@@ -38,7 +43,8 @@ def _ask(prompt: str) -> Optional[str]:
     if not is_interactive():
         return None
     try:
-        return input(prompt)
+        with live.paused():
+            return input(prompt)
     except _no_input_errors():
         return None
 
@@ -69,10 +75,8 @@ def get_user_confirmation(message: str, default: bool = True) -> bool:
         choice = _ask(f"\n{message}{suffix} ")
         if choice is None:
             # Callers expose force=True for scripts that really mean it.
-            print("\n[WARNING] No answer possible (non-interactive session).")
-            print(f"[PROMPT] {message}")
-            print("[ACTION] Not confirmed -- nothing was changed. "
-                  "Pass force=True to proceed without a prompt.")
+            pr.warning("Nothing was changed: this needs a yes, and nobody can answer here",
+                       note=message, hint="Pass `force=True` to go ahead without the question.")
             return False
         choice = choice.lower().strip()
         if not choice:
@@ -81,7 +85,7 @@ def get_user_confirmation(message: str, default: bool = True) -> bool:
             return True
         if choice in ('n', 'no'):
             return False
-        print("Please respond with 'y' or 'n'.")
+        pr.echo("Please answer y or n.")
 
 
 def ask_choice(message: str, choices, default: str) -> Optional[str]:
@@ -98,7 +102,7 @@ def ask_choice(message: str, choices, default: str) -> Optional[str]:
         choice = choice.strip() or default
         if choice in choices:
             return choice
-        print(f"Please answer one of {choices}.")
+        pr.echo(f"Please answer {pr.listed(choices, 'or')}.")
 
 def strip_timestamps(obj):
     """Recursively remove 'timestamp' keys from dicts/lists."""
@@ -117,6 +121,18 @@ def compute_file_hash(filepath):
     return sha256.hexdigest()
 
 
+def json_default(value):
+    """``json.dumps(default=json_default)``: numpy arrays and numbers as lists and plain
+    numbers, anything else JSON does not know as its text."""
+    return value.tolist() if isinstance(value, (np.ndarray, np.generic)) else str(value)
+
+
+def as_saved(value):
+    """``value`` as it reads back from a JSON file: tuples and numpy arrays as lists,
+    numpy numbers as plain ones."""
+    return json.loads(json.dumps(value, default=json_default))
+
+
 def strip_keys(obj, keys_to_strip):
     """Recursively remove specified keys from dicts/lists."""
     if isinstance(obj, dict):
@@ -130,7 +146,7 @@ def strip_keys(obj, keys_to_strip):
 def deep_diff(obj1, obj2, path=""):
     """Recursively compare two objects and return a list of difference descriptions."""
     diffs = []
-    if type(obj1) != type(obj2):
+    if type(obj1) is not type(obj2):
         diffs.append(f"{path}: type changed from {type(obj1).__name__} to {type(obj2).__name__}")
         return diffs
 
@@ -152,45 +168,5 @@ def deep_diff(obj1, obj2, path=""):
     else:
         if obj1 != obj2:
             diffs.append(f"{path}: {obj1!r} -> {obj2!r}")
-
-    return diffs
-
-
-def check_source_files(component_sources, geometry_dir="geometry"):
-    """
-    Check if source files have changed by comparing current file hash
-    against the saved hash. Returns a list of difference descriptions.
-    """
-    diffs = []
-    for comp_name, sources in (component_sources or {}).items():
-        saved_hash = sources.get('source_hash')
-        source_link = sources.get('source_link')
-        source_filename = sources.get('source_filename')
-
-        if not saved_hash:
-            continue
-
-        # Check internal copy first, then original source_link
-        internal_path = (os.path.join(geometry_dir, source_filename)
-                         if source_filename else None)
-
-        current_file = None
-        if internal_path and os.path.exists(internal_path):
-            current_file = internal_path
-        elif source_link and os.path.exists(source_link):
-            current_file = source_link
-
-        if current_file is None:
-            diffs.append(
-                f"'{comp_name}': source file not found "
-                f"(checked '{internal_path}' and '{source_link}')"
-            )
-            continue
-
-        current_hash = compute_file_hash(current_file)
-        if current_hash != saved_hash:
-            diffs.append(
-                f"'{comp_name}': source file content has changed ('{current_file}')"
-            )
 
     return diffs

@@ -32,6 +32,8 @@ The boundary conditions are applied using the surface integral term:
     an open circuit, i.e. a magnetic wall. This is what makes the extracted quantity an
     impedance matrix $\mathbf{Z}$; the scattering matrix is derived from it ([§5](s_parameters.md)). Ports are not
     absorbing boundaries: a port face does not by itself absorb an outgoing wave.
+    [§4](z_parameters.md) compares this with the port conditions that give $\mathbf{Y}$ or
+    $\mathbf{S}$ directly.
 
 ## Discretisation
 

@@ -17,6 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Tuple
 
+import cavsim3d.utils.printing as pr
+
 
 def load_or_run_reduced(
     project_path,
@@ -88,7 +90,7 @@ def load_or_run_reduced(
     return import_reduced_structures(project_path)
 
 
-class ImportedModel:
+class ImportedModel(pr.Viewable):
     """Another project used as a part of this one.
 
     Created with ``proj.import_project(path, mode=...)`` (the method cannot be
@@ -182,6 +184,20 @@ class ImportedModel:
         # when its project is reopened.
         return [{'op': 'import_model', 'project_path': str(self.project_path),
                  'mode': self.mode}]
+
+    def _view_message(self) -> pr.Message:
+        holds = {'rom': 'a reduced model', 'fom': 'full-order results, not reduced yet',
+                 'geometry': 'a geometry only: it is solved here'}[self.available]
+        items = [pr.Item('source', aside=str(self.project_path)),
+                 pr.Item('used', aside='read where it is' if self.mode == 'reference'
+                         else 'copied into this project'),
+                 pr.Item('holds', aside=holds)]
+        if self.ports:
+            items.append(pr.Item('ports', aside=', '.join(map(str, self.ports))))
+        if self.training_band:
+            items.append(pr.Item('valid', aside=f"{self.training_band['fmin_GHz']:.5g} to "
+                                 f"{self.training_band['fmax_GHz']:.5g} GHz"))
+        return pr.Message(None, 'Imported project', (self.project_path.name,), items)
 
     def __repr__(self):
         band = (f", band=[{self.training_band['fmin_GHz']:.3g}, "

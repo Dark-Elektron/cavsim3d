@@ -199,23 +199,6 @@ def block_dof_maps(ref_fes, comp_fes, ref_mesh, comp_mesh, n_blocks: int):
     ]
 
 
-def hetero_block_dof_maps(block_fes_meshes, comp_fes, comp_mesh, point_offsets):
-    """Per-block ``(ref_dofs, comp_dofs)`` maps for a *heterogeneous* compound.
-
-    Parameters
-    ----------
-    block_fes_meshes : list of (ref_fes, ref_mesh)
-        The source FE space + mesh for each block (may differ between blocks).
-    comp_fes, comp_mesh : the compound FE space / mesh.
-    point_offsets : list[int]
-        Base point index of each block (from :func:`replicate_blocks`).
-    """
-    return [
-        _node_dof_map(ref_fes, comp_fes, ref_mesh, comp_mesh, point_offsets[b])
-        for b, (ref_fes, ref_mesh) in enumerate(block_fes_meshes)
-    ]
-
-
 def assemble_compound_field(comp_fes, section_vectors, dof_maps) -> GridFunction:
     """Fill a compound ``GridFunction`` from per-section reference vectors.
 

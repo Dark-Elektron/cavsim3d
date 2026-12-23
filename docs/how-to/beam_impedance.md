@@ -17,13 +17,13 @@ proj.generate_mesh(maxh=0.008)                 # curve order 4 with a beam
 proj.fds.solve(fmin=0.5, fmax=1.5, nsamples=11, nportmodes=3, order=3)
 
 fom = proj.fds.fom
-zpar = fom.beam_impedance()                    # Z_par = -z_b in ohm, per frequency
+zpar = fom.beam_impedance()                    # Z_par = z_b in ohm, per frequency
 fom.plot_beam_impedance()
 ```
 
-`fom.tilde_labels` lists the beam as `b(1)` after the port modes. `fom.s_tilde` is the
-generalised scattering matrix `[[S, k], [h, z_b]]`, `fom.z_tilde` the same with every port
-mode open.
+`fom.tilde_labels` lists the beam as `b(1)` after the port modes. The beam impedance comes
+from `fom.s_csc`, the matrix `[[S, k], [h, z_b]]` of the CSC-BEAM method with every port mode
+matched (see [Get the generalised matrices](#get-the-generalised-matrices)).
 
 ## Place the beam, and read voltages along other lines
 
@@ -77,8 +77,8 @@ mode, which is odd in one offset only.
 ## Read the coupling to the port modes
 
 ```python
-k = fom.s_tilde_dict['b(1)2(1)']               # wave sent into port 2, mode 1
-h = fom.s_tilde_dict['1(1)b(1)']               # beam voltage of a wave from port 1, mode 1
+k = fom.s_csc_dict['b(1)2(1)']                 # wave sent into port 2, mode 1
+h = fom.s_csc_dict['1(1)b(1)']                 # beam voltage of a wave from port 1, mode 1
 z_open = fom.beam_impedance(ports='open')      # every port mode a magnetic wall
 ```
 
@@ -89,6 +89,31 @@ current, so for the port modes each port face is a magnetic wall, as in the eige
 (`get_resonant_frequencies()`). The beam passes through the faces either way. With open
 ports, a lossless structure below cut-off has a purely reactive beam impedance whose poles
 are the resonances of the eigenproblem.
+
+## Get the generalised matrices
+
+Every result with a beam gives four matrices over the port modes and the beams:
+
+```python
+Zt = fom.z_tilde        # [[Z, k_Z], [h_Z, z_oc]] in ohm, every port mode open
+Sc = fom.s_csc          # [[S, k], [h, z_b]], every port mode matched (CSC-BEAM): mixed units
+St = fom.s_tilde        # every port, the beam included, with waves: dimensionless
+Yt = fom.y_tilde        # in siemens, every port mode and the beam port short-circuited
+```
+
+- Every matrix uses the beam voltage $v = -\int E_z\,e^{jk_b z}\,\mathrm{d}z$, so that
+  $\tfrac12\mathrm{Re}(v\,i^*)$ is the power the beam gives the structure, and `s_tilde` and
+  `y_tilde` treat the beam as one more port. The CSC-BEAM paper uses $-v$: its $h$ and $z_b$
+  are the negatives of those in `s_csc`.
+- `s_tilde` refers the beam's waves to $R_b$ = 376.73 Ω, the wave impedance of the beam's
+  own field. Set `fom.beam_zref = 50.0` to use another value; the other matrices do not
+  depend on it.
+- The port block of `s_tilde` is not the S of the ports: the beam port is terminated in
+  $R_b$, not open. The port block of `s_csc` is.
+- `y_tilde` holds NaN at a frequency where the beam has no impedance (a uniform pipe): its
+  admittance is infinite there.
+- A voltage path without current (`add_beam_path`) adds a row to `z_tilde` and `s_csc`
+  only; `s_tilde` and `y_tilde` are square.
 
 ## Compute the HOM power per port
 
@@ -159,7 +184,7 @@ proj.add('cell', cell, n=3)                    # or proj.import_project(path, na
 proj.generate_mesh(maxh=0.01)
 proj.add_beam('beam')
 proj.fds.solve(fmin=1.0, fmax=1.3, nsamples=31, nportmodes=3, order=3)
-chain = proj.fds.foms.concatenate()            # the copies joined through their S~
+chain = proj.fds.foms.concatenate()            # the copies joined at their cuts
 zpar = chain.beam_impedance()
 ```
 
@@ -179,7 +204,7 @@ zpar = chain.beam_impedance()
 ## Reduce a model with the beam
 
 A reduced model carries the beam when the full-order sweep kept its field snapshots
-(`store_snapshots=True`, the default). It then gives $\tilde{S}$ and the beam impedance at
+(`store_snapshots=True`, the default). It then gives the generalised matrices and the beam impedance at
 any frequency of its band, in a few milliseconds per frequency:
 
 ```python
@@ -204,12 +229,14 @@ zpar = concat.beam_impedance()
   refuses a sweep that goes further.
 - Judge the rank by the beam impedance, not by the singular values alone: the field near
   the walls dominates the snapshots, while the beam reads $E_z$ on its own line.
+- After a change of the beam, solve and call `reduce()` again. Until then the reduced model
+  keeps its port results only.
 - An imported part needs a reduced model with the beam in its own project:
   `proj.fds.fom.reduce(tol)` there, after a solve with the beam.
 - A narrow resonance (a loaded Q of 10^6 is a line 1 kHz wide at 1 GHz) falls between the
   points of any grid. Place points on it: `get_external_q()` gives the loaded resonances,
   and `rom.solve(frequencies=...)` (or `concat.solve`) takes any frequencies in GHz.
-- `store_snapshots=False` keeps S, Z and $\tilde{S}$ only, not the reduced solution of every
+- `store_snapshots=False` keeps S, Z and the generalised matrices only, not the reduced solution of every
   frequency: use it for long sweeps of large joined models.
 
 ## Get accurate beam results
@@ -253,4 +280,6 @@ zpar = concat.beam_impedance()
 
 **See also:** [Results](../reference/results.md#beams) for every beam quantity and label;
 [§9 Beam excitation](../theory/beam.md) for the formulation;
-[§10](../theory/beam_reduction.md) for reduced models with the beam.
+[§10](../theory/generalised_matrices.md) for the generalised matrices;
+[§11](../theory/beam_conversions.md) for the conversions between them;
+[§12](../theory/beam_reduction.md) for reduced models with the beam.

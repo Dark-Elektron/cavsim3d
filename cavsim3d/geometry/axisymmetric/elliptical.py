@@ -1,9 +1,10 @@
 """Elliptical cavities (cavsim2d's ``EllipticalCavity`` / ``EllipticalCavityFlatTop``)."""
 
-import warnings
 from typing import Optional
 
 import numpy as np
+
+import cavsim3d.utils.printing as pr
 
 from .base import AxisymmetricGeometry, _beampipe_option
 from .contours import elliptical_profile, half_cell_sequence, elliptical_profile_from_half_cells
@@ -36,10 +37,10 @@ def _unify_equator_radius(mid, left, right, n_cells):
     if np.allclose(req, req[0]):
         return
     canonical, source = (req[0], 'mid-cell') if n_cells >= 2 else (req[1], 'end-cell-left')
-    warnings.warn(
-        f"Req differs across cells (mid={req[0]}, end-left={req[1]}, end-right={req[2]}). "
-        f"Req is shared by every cell; using the {source} value ({canonical}).",
-        UserWarning, stacklevel=3)
+    pr.warning(f"Req differs across cells: the {source} value is used, {canonical:g}",
+               items=[('mid_cell', req[0]), ('end_cell_left', req[1]),
+                      ('end_cell_right', req[2])],
+               note="Every cell shares one equator radius.")
     for cell in (mid, left, right):
         cell[6] = canonical
 

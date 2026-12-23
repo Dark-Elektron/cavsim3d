@@ -1,15 +1,18 @@
-# primitives.py (with analytical support and tagging)
-"""Primitive geometries with tagging and analytical solution support."""
+# primitives.py
+"""Primitive geometries: waveguides, box and sphere."""
 
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import numpy as np
-import json
 
 from netgen.occ import Rectangle, X, Y, Z, Cylinder, Axes
 
 from .base import BaseGeometry
-from .component_registry import ComputeMethod
+
+#: Written with a waveguide's arguments into its history.  The option it belonged to is
+#: gone (no solver read it), but solve() compares the history with the saved one: without
+#: this entry, projects saved before would count as changed and be solved again.
+_RECORDED_METHOD = {'compute_method': 'numeric'}
 
 
 def _length_arg(value, alias, name: str, alias_name: str) -> float:
@@ -38,7 +41,7 @@ def _replay_after_init(obj: BaseGeometry, history: List[dict]) -> BaseGeometry:
 
 class RectangularWaveguide(BaseGeometry):
     """
-    Rectangular waveguide with optional analytical solution.
+    Rectangular waveguide.
     
     Parameters
     ----------
@@ -50,13 +53,6 @@ class RectangularWaveguide(BaseGeometry):
         Length (z-dimension) [m]; ``length=`` is accepted too
     maxh : float
         Maximum mesh element size
-    compute_method : str or ComputeMethod
-        'numeric', 'analytical', or 'semi_analytical'
-    
-    Notes
-    -----
-    When `compute_method='analytical'`, the solver uses closed-form
-    expressions for TE/TM modes instead of FEM.
     """
 
     def __init__(
@@ -65,7 +61,6 @@ class RectangularWaveguide(BaseGeometry):
             L: Optional[float] = None,
             b: Optional[float] = None,
             maxh: float = 0.05,
-            compute_method: str = 'numeric',
             *,
             length: Optional[float] = None,
     ):
@@ -75,15 +70,10 @@ class RectangularWaveguide(BaseGeometry):
         self.b = b if b is not None else a / 2
         self.L = L
         self.maxh = maxh
-        
-        if isinstance(compute_method, str):
-            self._compute_method = ComputeMethod[compute_method.upper()]
-        else:
-            self._compute_method = compute_method
 
         self.build()
         self.generate_mesh(maxh=maxh)
-        self._record('__init__', a=a, L=L, b=b, maxh=maxh, compute_method=compute_method)
+        self._record('__init__', a=a, L=L, b=b, maxh=maxh, **_RECORDED_METHOD)
 
     def build(self) -> None:
         """Build rectangular waveguide geometry."""
@@ -102,11 +92,6 @@ class RectangularWaveguide(BaseGeometry):
         self.geo.mat('vacuum')
         self.bc = 'left|right|top|bottom'
         self._bc_explicitly_set = True
-        self.invalidate_tag()
-
-    @property
-    def supports_analytical(self) -> bool:
-        return True
 
     @property
     def cutoff_frequency_TE10(self) -> float:
@@ -114,28 +99,8 @@ class RectangularWaveguide(BaseGeometry):
         from cavsim3d.core.constants import c0
         return c0 / (2 * self.a)
 
-    @property
-    def cutoff_wavenumber_TE10(self) -> float:
-        """Cutoff wavenumber for TE10 mode [rad/m]."""
-        return np.pi / self.a
-
     def get_dimensions(self) -> dict:
         return {'a': self.a, 'b': self.b, 'L': self.L}
-    
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {
-            'class': 'RectangularWaveguide',
-            'a': float(self.a),
-            'b': float(self.b),
-            'L': float(self.L),
-            'bc': self.bc
-        }
-    
-    def _get_mesh_params(self) -> Dict[str, Any]:
-        return {
-            'maxh': self.maxh,
-            'nv': self.mesh.nv if self.mesh else None
-        }
     
     def get_analytical_modes(self, n_modes: int = 10) -> List[Dict[str, Any]]:
         """
@@ -179,38 +144,16 @@ class RectangularWaveguide(BaseGeometry):
         L = params.get('L', 0.2)
         b = params.get('b')
         maxh = params.get('maxh', 0.05)
-        meth = params.get('compute_method', 'numeric')
         
-        obj = cls(a=a, L=L, b=b, maxh=maxh, compute_method=meth)
+        obj = cls(a=a, L=L, b=b, maxh=maxh)
         return _replay_after_init(obj, history)
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        # Export STEP file
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)
 
 class CircularWaveguide(BaseGeometry):
-    """Circular waveguide with optional analytical solution.
+    """Circular waveguide.
 
     Parameters
     ----------
@@ -220,8 +163,6 @@ class CircularWaveguide(BaseGeometry):
         Length along z [m]; ``L=`` is accepted too
     maxh : float
         Maximum mesh element size [m]
-    compute_method : str or ComputeMethod
-        'numeric', 'analytical', or 'semi_analytical'
     """
 
     def __init__(
@@ -229,7 +170,6 @@ class CircularWaveguide(BaseGeometry):
             radius: float,
             length: Optional[float] = None,
             maxh: float = 0.05,
-            compute_method: str = 'numeric',
             *,
             L: Optional[float] = None,
     ):
@@ -238,15 +178,10 @@ class CircularWaveguide(BaseGeometry):
         self.radius = radius
         self.length = length
         self.maxh = maxh
-        
-        if isinstance(compute_method, str):
-            self._compute_method = ComputeMethod[compute_method.upper()]
-        else:
-            self._compute_method = compute_method
 
         self.build()
         self.generate_mesh(maxh=maxh)
-        self._record('__init__', radius=radius, length=length, maxh=maxh, compute_method=compute_method)
+        self._record('__init__', radius=radius, length=length, maxh=maxh, **_RECORDED_METHOD)
 
     def build(self) -> None:
         self.geo = Cylinder(Axes((0, 0, 0), Z), r=self.radius, h=self.length)
@@ -264,11 +199,6 @@ class CircularWaveguide(BaseGeometry):
         self.geo.mat('vacuum')
         self.bc = 'default'
         self._bc_explicitly_set = True
-        self.invalidate_tag()
-
-    @property
-    def supports_analytical(self) -> bool:
-        return True
 
     @property
     def cutoff_frequency_TE11(self) -> float:
@@ -284,17 +214,6 @@ class CircularWaveguide(BaseGeometry):
 
     def get_dimensions(self) -> dict:
         return {'radius': self.radius, 'length': self.length}
-    
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {
-            'class': 'CircularWaveguide',
-            'radius': float(self.radius),
-            'length': float(self.length),
-            'bc': self.bc
-        }
-    
-    def _get_mesh_params(self) -> Dict[str, Any]:
-        return {'maxh': self.maxh, 'nv': self.mesh.nv if self.mesh else None}
 
     @classmethod
     def _rebuild_from_history(
@@ -313,34 +232,13 @@ class CircularWaveguide(BaseGeometry):
         radius = params.get('radius', 0.05)
         length = params.get('length', 0.2)
         maxh = params.get('maxh', 0.05)
-        meth = params.get('compute_method', 'numeric')
         
-        obj = cls(radius=radius, length=length, maxh=maxh, compute_method=meth)
+        obj = cls(radius=radius, length=length, maxh=maxh)
         return _replay_after_init(obj, history)
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)
 
 
 class Box(BaseGeometry):
@@ -407,14 +305,6 @@ class Box(BaseGeometry):
         self.geo.mat('vacuum')
         self.bc = '|'.join(walls)
         self._bc_explicitly_set = True
-        self.invalidate_tag()
-    
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {
-            'class': 'Box',
-            'dimensions': tuple(float(d) for d in self.dimensions),
-            'port_faces': self.port_faces
-        }
 
     @classmethod
     def _rebuild_from_history(
@@ -439,27 +329,7 @@ class Box(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)
 
 
 class Sphere(BaseGeometry):
@@ -489,14 +359,6 @@ class Sphere(BaseGeometry):
         self.geo.mat(self.material)
         self.bc = 'wall'
         self._bc_explicitly_set = True
-        self.invalidate_tag()
-
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {
-            'class': 'Sphere',
-            'radius': float(self.radius),
-            'material': self.material,
-        }
 
     @classmethod
     def _rebuild_from_history(
@@ -518,24 +380,4 @@ class Sphere(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save primitive geometry as STEP + history."""
-        project_path = Path(project_path)
-        geo_dir = project_path / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-
-        meta = {
-            'type': self.__class__.__name__,
-            'module': self.__class__.__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)

@@ -5,7 +5,7 @@ import numpy as np
 from scipy.special import jn_zeros, jnp_zeros
 from cavsim3d.core.constants import mu0, eps0, c0
 from cavsim3d.utils.plot_mixin import PlotMixin
-import cavsim3d.utils.printing as pr
+from cavsim3d.utils.views import table
 
 
 
@@ -143,12 +143,6 @@ class CWGAnalytical(PlotMixin):
 
         return cls._bessel_derivative_zeros_cache[key]
 
-    @classmethod
-    def clear_cache(cls) -> None:
-        """Clear the Bessel zeros cache."""
-        cls._bessel_zeros_cache.clear()
-        cls._bessel_derivative_zeros_cache.clear()
-
     # =========================================================================
     # Cutoff Properties
     # =========================================================================
@@ -246,10 +240,6 @@ class CWGAnalytical(PlotMixin):
 
         return Z
 
-    def wave_impedance_TE11(self, freq: Union[float, np.ndarray]) -> np.ndarray:
-        """Wave impedance for fundamental TE11 mode."""
-        return self.wave_impedance(freq, mode_type='TE', n=1, m=1)
-
     # =========================================================================
     # Propagation Constant
     # =========================================================================
@@ -294,10 +284,6 @@ class CWGAnalytical(PlotMixin):
             kz = omega * eps0 * Z
 
         return kz
-
-    def propagation_constant_TE11(self, freq: Union[float, np.ndarray]) -> np.ndarray:
-        """Propagation constant for fundamental TE11 mode."""
-        return self.propagation_constant(freq, mode_type='TE', n=1, m=1)
 
     # =========================================================================
     # Z-Parameters
@@ -430,14 +416,6 @@ class CWGAnalytical(PlotMixin):
             'mode': f'{mode_type}{n}{m}'
         }
 
-    def s_parameters_TE11(
-        self,
-        freq: Union[float, np.ndarray],
-        Z0_ref: Union[float, np.ndarray, str] = 'Zw'
-    ) -> Dict[str, np.ndarray]:
-        """S-parameters for fundamental TE11 mode."""
-        return self.s_parameters(freq, Z0_ref, mode_type='TE', n=1, m=1)
-
     def s_parameters_matched(
         self,
         freq: Union[float, np.ndarray],
@@ -526,10 +504,6 @@ class CWGAnalytical(PlotMixin):
             'frequencies': freq.real,
             'mode': f'{mode_type}{n}{m}'
         }
-
-    def abcd_parameters_TE11(self, freq: Union[float, np.ndarray]) -> Dict[str, np.ndarray]:
-        """ABCD parameters for fundamental TE11 mode."""
-        return self.abcd_parameters(freq, mode_type='TE', n=1, m=1)
 
     # =========================================================================
     # Eigenfrequencies
@@ -671,30 +645,24 @@ class CWGAnalytical(PlotMixin):
             for m in range(1, m_max + 1):
                 for p in range(p_start, p_max + 1):
                     if not tm_only:
-                        try:
-                            kc_te = self.cutoff_wavenumber_TE(n, m)
-                            kz = p * np.pi / self.length
-                            k_squared = kc_te**2 + kz**2
-                            if k_squared < 1e-20:
-                                continue
-                            k_sq_r = round(k_squared, 10)
-                            if k_sq_r not in eigenvalue_modes:
-                                eigenvalue_modes[k_sq_r] = []
-                            eigenvalue_modes[k_sq_r].append((n, m, p, 'TE'))
-                        except Exception:
-                            pass
+                        kc_te = self.cutoff_wavenumber_TE(n, m)
+                        kz = p * np.pi / self.length
+                        k_squared = kc_te**2 + kz**2
+                        if k_squared < 1e-20:
+                            continue
+                        k_sq_r = round(k_squared, 10)
+                        if k_sq_r not in eigenvalue_modes:
+                            eigenvalue_modes[k_sq_r] = []
+                        eigenvalue_modes[k_sq_r].append((n, m, p, 'TE'))
 
                     if p >= 1 and not te_only:
-                        try:
-                            kc_tm = self.cutoff_wavenumber_TM(n, m)
-                            kz = p * np.pi / self.length
-                            k_squared = kc_tm**2 + kz**2
-                            k_sq_r = round(k_squared, 10)
-                            if k_sq_r not in eigenvalue_modes:
-                                eigenvalue_modes[k_sq_r] = []
-                            eigenvalue_modes[k_sq_r].append((n, m, p, 'TM'))
-                        except Exception:
-                            pass
+                        kc_tm = self.cutoff_wavenumber_TM(n, m)
+                        kz = p * np.pi / self.length
+                        k_squared = kc_tm**2 + kz**2
+                        k_sq_r = round(k_squared, 10)
+                        if k_sq_r not in eigenvalue_modes:
+                            eigenvalue_modes[k_sq_r] = []
+                        eigenvalue_modes[k_sq_r].append((n, m, p, 'TM'))
 
         sorted_eigenvalues = sorted(eigenvalue_modes.keys())
         return self._format_eigenfrequency_results(
@@ -913,69 +881,12 @@ class CWGAnalytical(PlotMixin):
 
         type_str = "All Modes" if mode_types is None else ", ".join(mode_types)
 
-        print("\n" + "=" * 90)
-        print(f"Circular Cavity Eigenfrequencies ({type_str})")
-        print(f"Dimensions: radius={self.radius*1e3:.1f}mm, L={self.length*1e3:.1f}mm")
-        print("=" * 90)
-        print(f"{'Rank':<6} {'Frequency [GHz]':<18} {'k [rad/m]':<15} {'Modes'}")
-        print("-" * 90)
-
-        for i, (f, k, mode_string, modes) in enumerate(results, 1):
-            print(f"{i:<6} {f:<18.6f} {k:<15.4f} {mode_string}")
-
-        print("=" * 90)
-
-    def list_cutoff_frequencies(
-        self,
-        n_max: int = 5,
-        m_max: int = 5
-    ) -> List[Dict]:
-        """Get list of cutoff frequencies sorted by value."""
-        modes = []
-
-        for n in range(n_max + 1):
-            for m in range(1, m_max + 1):
-                try:
-                    f_c_ghz = self.cutoff_frequency_TE(n, m)
-                    modes.append({
-                        'type': 'TE', 'n': n, 'm': m,
-                        'label': f'TE{n}{m}', 'fc': f_c_ghz,
-                        'kc': self.cutoff_wavenumber_TE(n, m)
-                    })
-                except Exception:
-                    pass
-
-        for n in range(n_max + 1):
-            for m in range(1, m_max + 1):
-                try:
-                    f_c_ghz = self.cutoff_frequency_TM(n, m)
-                    modes.append({
-                        'type': 'TM', 'n': n, 'm': m,
-                        'label': f'TM{n}{m}', 'fc': f_c_ghz,
-                        'kc': self.cutoff_wavenumber_TM(n, m)
-                    })
-                except Exception:
-                    pass
-
-        modes.sort(key=lambda x: x['fc'])
-        return modes
-
-    def print_cutoff_frequencies(self, n_max: int = 5, m_max: int = 5) -> None:
-        """Print table of cutoff frequencies."""
-        print(f"\nCutoff frequencies for circular waveguide (radius = {self.radius*1e3:.1f} mm)")
-        print("=" * 60)
-
-        modes = self.list_cutoff_frequencies(n_max, m_max)
-
-        pr.echo(f"{'Mode':<10} {'f_c [GHz]':>12} {'λ_c [mm]':>12} {'kc [rad/m]':>15}")
-        print("-" * 50)
-        for mode in modes[:15]:
-            wavelength = c0 / (mode['fc'] * 1e9) * 1e3  # mm
-            print(f"{mode['label']:<10} {mode['fc']:>12.4f} "
-                  f"{wavelength:>12.2f} {mode['kc']:>15.4f}")
-
-        print("=" * 60)
-        print(f"Note: TE11 is the fundamental mode with fc = {self.fc:.4f} GHz")
+        table('Resonant frequencies of the circular cavity',
+              (f"radius {self.radius*1e3:.1f} mm", f"length {self.length*1e3:.1f} mm",
+               type_str if mode_types else ''),
+              ('rank', 'f [GHz]', 'k [rad/m]', 'modes'),
+              [(i, f"{f:.6f}", f"{k:.4f}", mode_string)
+               for i, (f, k, mode_string, _) in enumerate(results, 1)])
 
     # =========================================================================
     # PlotMixin interface — lazy compute + required properties
@@ -1192,28 +1103,15 @@ def print_eigenfrequency_comparison(
         fem_freqs, radius, length, n_modes
     )
 
-    print("\n" + "=" * 85)
-    print("Eigenfrequency Comparison: FEM vs Analytical (Circular Waveguide)")
-    print(f"Dimensions: radius={radius*1e3:.1f}mm, L={length*1e3:.1f}mm")
-    print("=" * 85)
-    print(f"{'Index':<6} {'FEM [GHz]':<14} {'Analytical [GHz]':<18} "
-          f"{'Mode(s)':<25} {'Error [%]':<10}")
-    print("-" * 85)
-
-    for idx in sorted(matches.keys()):
-        m = matches[idx]
-        print(f"{idx:<6} {m['fem_freq']:<14.4f} {m['anal_freq']:<18.4f} "
-              f"{m['mode']:<25} {m['error']*100:<10.2f}")
-
+    notes = []
     if len(unmatched) > 0:
-        print("-" * 85)
-        print("Unmatched FEM frequencies:")
-        for idx in unmatched[:10]:
-            print(f"  Index {idx}: {fem_freqs[idx]:.4f} GHz")
-
+        notes.append("without an analytical match: " + ", ".join(
+            f"{fem_freqs[i]:.4f} GHz (index {i})" for i in unmatched[:10]))
     if len(errors) > 0:
-        print("-" * 85)
-        print(f"Matched modes: {len(errors)}/{len(fem_freqs)}")
-        print(f"Mean error: {np.mean(errors)*100:.2f}%")
-        print(f"Max error:  {np.max(errors)*100:.2f}%")
-    print("=" * 85)
+        notes.append(f"{len(errors)} of {len(fem_freqs)} modes matched · mean error "
+                     f"{np.mean(errors)*100:.2f}% · largest {np.max(errors)*100:.2f}%")
+    table('Resonant frequencies, computed and analytical',
+          ('circular waveguide', f"radius {radius*1e3:.1f} mm", f"length {length*1e3:.1f} mm"),
+          ('index', 'computed [GHz]', 'analytical [GHz]', 'modes', 'error [%]'),
+          [(i, f"{m['fem_freq']:.4f}", f"{m['anal_freq']:.4f}", m['mode'],
+            f"{m['error']*100:.2f}") for i, m in sorted(matches.items())], notes)

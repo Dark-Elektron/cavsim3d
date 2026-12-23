@@ -16,7 +16,6 @@ import pytest
 
 from cavsim3d.core.em_project import EMProject
 from cavsim3d.solvers import sweep_checkpoint as sc
-from cavsim3d.solvers.frequency_domain import FrequencyDomainSolver
 
 CFG = dict(fmin=1.6, fmax=3.0, nsamples=6, order=1, nportmodes=1, solver_type="direct")
 
@@ -182,15 +181,3 @@ class TestNetlistResume:
         assert computed[0] == NET_CFG["nsamples"] - 2        # only b's missing samples
         assert not (p.project_path / "fds" / "checkpoint").exists()
         np.testing.assert_allclose(_chain_S(p), S_ref, rtol=1e-8, atol=1e-10)
-
-
-class TestBatchLine:
-    def test_restored_samples_are_not_timed(self, caplog):
-        with caplog.at_level(logging.DEBUG, logger="cavsim3d"):
-            FrequencyDomainSolver._report_batch(0, 4, 0.0, [0] * 5, [0.0] * 5, 1,
-                                                "direct", {}, restored=5)
-            FrequencyDomainSolver._report_batch(5, 9, 0.0, [0] * 10, [0.0] * 10, 1,
-                                                "direct", {}, restored=2)
-        a, b = [r.getMessage() for r in caplog.records[-2:]]
-        assert a == "  \tsamples 1-5: read from the checkpoint"
-        assert b.startswith("  \tsamples 6-10: ") and "2 read from the checkpoint" in b

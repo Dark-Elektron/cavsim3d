@@ -32,6 +32,7 @@ The importer takes ports from the file when it defines them (named entities cont
 of the model's main axis `port1` and `port2`. Always check the result:
 
 ```python
+print(geo)                       # file, size, solids, ports and mesh
 proj.fds.print_port_map()        # port geometry (rectangular, circular, coaxial, ...) and role
 geo.show()                       # port faces are drawn red
 ```
@@ -51,8 +52,15 @@ The faces in the map become the model's only external ports: every other face th
 port name, from the file or from the automatic naming, becomes a wall again (ports on
 cutting planes stay). `assign_ports` drops an existing mesh, so mesh afterwards.
 
-`geo.show_planar_faces()` draws the model with its flat faces highlighted. To name the end
-faces along a different axis instead, use `geo.name_faces_by_position(axis="X")`.
+`geo.show_planar_faces()` draws the model with its flat faces highlighted.
+
+If the ports are the ends of the model along another axis, name the ends instead of the
+faces:
+
+```python
+geo.define_ports(xmin=True, xmax=True)          # port1 at the low-x end, port2 at the other
+proj.generate_mesh(maxh=0.005)
+```
 
 ## Put the parts along another axis
 
@@ -79,6 +87,10 @@ proj.generate_mesh(maxh=0.04)
 
 `add_splitting_plane_at_x` and `add_splitting_plane_at_y` cut across the other axes. The cut
 faces become internal ports, and `solve()` then solves each domain on its own.
+
+Cut where the cross-section holds one material if you can. A cut through several materials
+needs many port modes (`nportmodes={"port2": 14, "default": 1}`) to join the domains
+accurately; joining warns when there are fewer than propagate.
 
 ## Mesh an imported model
 

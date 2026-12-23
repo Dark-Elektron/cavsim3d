@@ -1,23 +1,21 @@
 # 9. Beam Excitation
 
 A charged particle beam travelling through the structure excites it through a source term in
-the field equation, next to the port modes. Its response gives the **beam impedance**[^chao][^zotter]
-and the coupling between the beam and the port modes. Together with the S-matrix they form the
-generalised scattering matrix $\tilde{\mathbf{S}}$ of the CSC-BEAM method of Flisgen et
-al.[^csc], through which segments are concatenated. Equation numbers in parentheses, such as
-(eq. 4), refer to that paper.
+the field equation, next to the port modes. This section treats the beam as a source: its current,
+the field it carries with it, and the field it excites in the structure, whose voltage along the
+beam gives the **beam impedance**[^chao][^zotter]. [Section 10](generalised_matrices.md) adds the
+port modes and collects them and the beam in generalised matrices, in which the beam is one more
+port. Equation numbers in parentheses, such as (eq. 4), refer to the CSC-BEAM paper of Flisgen
+et al.[^csc]
 
 !!! note "What the code implements"
     `proj.add_beam()` adds a beam to the full-order solve with the scattered-field
     formulation of [§9.6](#96-scattered-field-formulation), for $\beta = 1$ and a beam line in
     vacuum ($v_b^2\mu_b\varepsilon_b = 1$), with the contrast load wherever the material
-    differs. The outputs are $\tilde{\mathbf{Z}}$ ([§9.7](#97-port-voltages-and-currents-with-the-beam))
-    and $\tilde{\mathbf{S}}$ ([§9.8](#98-generalised-scattering-matrix)); full-order parts
-    are joined as in [§9.9](#99-concatenation-of-segments). Glued parts share one beam phase,
-    so $\mathbf{d} = (1, 1)$. Repeated or imported parts are solved in their own frames: the
-    copy whose frame sits at $z_i$ in the frame of the first part enters with
-    $d_i = e^{-jk_b z_i}$. Reduced models carry the beam as described in
-    [§10](beam_reduction.md). The materials are those of [§1](maxwell.md):
+    differs. The beam column ([§9.7](#97-the-beam-column)) is solved with the factorisation of
+    the port excitations, and the solve assembles the generalised matrices of
+    [§10](generalised_matrices.md). Reduced models carry the beam as described in
+    [§12](beam_reduction.md). The materials are those of [§1](maxwell.md):
     $\mu = \mu_0\mu_r$ and the complex permittivity $\varepsilon_c$ with conductivity and
     loss tangent. The walls are perfect conductors.
 
@@ -100,25 +98,36 @@ continuous. It is evaluated with Gauss points on every edge of the beam line.
 
 ## 9.3 Beam Voltage and Beam Impedance
 
-The beam picks up the voltage (eq. 5)
+The beam voltage is
 
 $$
-v = \int_{z_{\min}}^{z_{\max}} E_z(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z ,
+v = -\int_{z_{\min}}^{z_{\max}} E_z(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z ,
 $$
 
-the longitudinal field at its own position with its own phase $e^{-jk_b z}$ removed. The ratio
-$v/i$ is the beam impedance. Its value depends on how the ports are terminated: open ports give
-$z_{oc}$ ([§9.7](#97-port-voltages-and-currents-with-the-beam)), matched ports give $z_b$
-([§9.8](#98-generalised-scattering-matrix)). The longitudinal impedance is its negative,
-$Z_\parallel = -v/i$.
+the longitudinal field at the beam's own position with its own phase $e^{-jk_b z}$ removed, with a
+minus sign: a charge travelling with the beam gains the energy $-v$ per unit charge, the voltage of
+(eq. 5). With the minus sign the beam is a port oriented like the port modes: with the current of
+(eq. 4),
+
+$$
+-\frac12\,\mathrm{Re}\int_\Omega \mathbf{E}\cdot\mathbf{J}^*\,\mathrm{d}\Omega
+= -\frac12\,\mathrm{Re}\left(i^*\int_{z_{\min}}^{z_{\max}} E_z(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z\right)
+= \frac12\,\mathrm{Re}\left(v\,i^*\right)
+$$
+
+is the power the beam gives the structure. The ratio $v/i$ is the beam impedance, the
+longitudinal impedance $Z_\parallel$. Its value depends on how the ports are terminated: open
+ports give $z_{oc}$ ([§9.7](#97-the-beam-column)), short-circuited ports give $z_{sc}$
+([§10.3](generalised_matrices.md#103-alternative-admittance-matrices)), and matched ports give $z_b$
+([§10.4](generalised_matrices.md#104-alternative-scattering-matrices)).
 
 In terms of the field coefficients, $v = \mathbf{c}(\omega)^T\mathbf{x}$ with
 
 $$
-c_j(\omega) = \int_{z_{\min}}^{z_{\max}} N_{j,z}(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z ,
+c_j(\omega) = -\int_{z_{\min}}^{z_{\max}} N_{j,z}(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z ,
 $$
 
-the line integral of the load vector with the opposite phase.
+minus the line integral of the load vector with the opposite phase.
 
 ## 9.4 The Beam's Own Field
 
@@ -351,7 +360,8 @@ The coefficients of $\mathbf{E}_s$ are split into the free degrees of freedom (f
 PEC walls (d). The latter are prescribed: $\mathbf{g}(\omega)$, the coefficients of the interpolant
 of $-\mathbf{E}^{free}$ on the walls. With
 $\mathbf{A}(\omega) = \mathbf{K} + j\omega\,\mathbf{C} - \omega^2(\mathbf{M} - j\mathbf{D})$ partitioned in
-the same way, and $\mathbf{f}^{\,s}(\omega)$ the boundary load above,
+the same way, and $\mathbf{f}^{\,s}(\omega)$ the load: the boundary data above and, in materials that
+differ from the reference medium, the contrast source,
 
 $$
 \mathbf{A}_{ff}(\omega)\,\mathbf{e}_f = \mathbf{f}^{\,s}_f(\omega) - \mathbf{A}_{fd}(\omega)\,\mathbf{g}(\omega),
@@ -362,168 +372,46 @@ $$
 The matrix is that of the port excitations, so one factorisation per frequency serves the ports
 and the beam.
 
-## 9.7 Port Voltages and Currents with the Beam
+## 9.7 The Beam Column
 
-On a port face the beam crosses, the modal voltages and currents describe the field beyond the
-beam's own field in the pipe:
-
-$$
-V_m = \int_{\Gamma_p}\bigl(\mathbf{E} - \mathbf{E}^{inc}\bigr)\cdot\mathbf{e}_m\,\mathrm{d}S, \qquad
-\mathbf{n}\times\bigl(\mathbf{H} - \mathbf{H}^{inc}\bigr) = \sum_m I_m\,\mathbf{e}_m ;
-$$
-
-on the other port faces $\mathbf{E}^{inc} = \mathbf{H}^{inc} = 0$, as in [§4](z_parameters.md). The
-structure is linear in the port currents $\mathbf{I}$ and the beam current $i$:
+The solution of [§9.6](#96-scattered-field-formulation) with every port mode open is the **beam
+column** $\mathbf{e}_s$: the field that the beam excites in the structure on its own. All of its
+data are proportional to the beam current. Per unit current they make up the beam's load
 
 $$
-\mathbf{V} = \mathbf{Z}\,\mathbf{I} + \mathbf{k}_Z\, i, \qquad
-v = \mathbf{h}_Z\,\mathbf{I} + z_{oc}\, i .
+\hat{\mathbf{f}}(\omega) = \frac{1}{i}\bigl(\mathbf{f}^{\,s}_f(\omega) - \mathbf{A}_{fd}(\omega)\,\mathbf{g}(\omega)\bigr) ,
 $$
 
-- $\mathbf{Z} = j\,\mathbf{B}^T\mathbf{X}$, from the port excitations ([§4](z_parameters.md)).
-- $\mathbf{h}_Z = j\,\mathbf{c}(\omega)^T\mathbf{X}$: the beam voltage of the port excitations, whose
-  field coefficients are $j\mathbf{X}$.
-- $\mathbf{k}_Z$ and $z_{oc}$ come from the beam column of [§9.6](#96-scattered-field-formulation).
-  It has $\mathbf{I} = 0$, since $\mathbf{n}\times\mathbf{H} = \mathbf{n}\times\mathbf{H}^{inc}$ on the port
-  faces.
-
-The beam column gives
+so that the beam column solves
 
 $$
-k_{Z,m} = \frac{1}{i}\int_{\Gamma_p}\bigl(\mathbf{E}_s + \mathbf{E}^{free} - \mathbf{E}^{inc}\bigr)\cdot\mathbf{e}_m\,\mathrm{d}S,
+\mathbf{A}(\omega)\,\mathbf{e}_s = \hat{\mathbf{f}}(\omega)\, i ,
 $$
 
+written, like the systems of [§10](generalised_matrices.md), for the free coefficients, with the
+share of the wall coefficients $\mathbf{g}$ in the load and in the outputs.
+[§12.1](beam_reduction.md#121-the-full-order-beam-column) keeps the two apart.
+
+**Beam impedance.** The beam voltage of the beam column, $v = \mathbf{c}(\omega)^T\mathbf{e}_s$
+([§9.3](#93-beam-voltage-and-beam-impedance)), is proportional to the beam current. The ratio is the
+beam impedance with every port mode open,
+
 $$
-z_{oc} = \frac{1}{i}\int_{z_{\min}}^{z_{\max}} E_{s,z}(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z
-= \frac{1}{i}\,\mathbf{c}(\omega)^T\mathbf{e}_s .
+z_{oc} = \frac{1}{i}\,\mathbf{c}(\omega)^T\mathbf{e}_s
+= -\frac{1}{i}\int_{z_{\min}}^{z_{\max}} E_{s,z}(x_b, y_b, z)\,e^{jk_b z}\,\mathrm{d}z ,
 $$
 
-On a face filled with the reference medium, $\mathbf{E}^{inc}_t - \mathbf{E}^{free}_t = \mathbf{E}^{reg}_t$,
-so $\mathbf{k}_Z = \frac{1}{i}\,\mathbf{B}^T(\mathbf{e}_s - \hat{\mathbf{e}}^{reg})$, with $\hat{\mathbf{e}}^{reg}$ the
-coefficients of $\mathbf{E}^{reg}_t$ on the face.
-
-The voltage of $\mathbf{E}^{free}$ itself is left out of $z_{oc}$. It is the voltage of the beam in
-the unbounded reference medium: zero for $v_b^2\mu_b\varepsilon_b = 1$, where $\mathbf{E}^{free}$ has no
+the longitudinal impedance $Z_\parallel$ of the structure with open ports. The
+voltage of $\mathbf{E}^{free}$ itself is left out of $z_{oc}$. It is the voltage of the beam in the
+unbounded reference medium: zero for $v_b^2\mu_b\varepsilon_b = 1$, where $\mathbf{E}^{free}$ has no
 $z$-component, and infinite for a line beam otherwise, where $E^{free}_z \propto K_0(\kappa_b\rho)$
 ([§9.4](#94-the-beams-own-field)). $z_{oc}$ is therefore the beam impedance of the structure relative
 to the unbounded reference medium.
 
-## 9.8 Generalised Scattering Matrix
-
-With the pseudo-waves of [§5.3](s_parameters.md#53-z-to-s-conversion),
-
-$$
-\mathbf{a} = \tfrac12\,\mathbf{Z}_{\mathrm{ref}}^{-1/2}\bigl(\mathbf{V} + \mathbf{Z}_{\mathrm{ref}}\mathbf{I}\bigr), \qquad
-\mathbf{b} = \tfrac12\,\mathbf{Z}_{\mathrm{ref}}^{-1/2}\bigl(\mathbf{V} - \mathbf{Z}_{\mathrm{ref}}\mathbf{I}\bigr),
-$$
-
-so that $\mathbf{V} = \mathbf{Z}_{\mathrm{ref}}^{1/2}(\mathbf{a} + \mathbf{b})$ and
-$\mathbf{I} = \mathbf{Z}_{\mathrm{ref}}^{-1/2}(\mathbf{a} - \mathbf{b})$. Inserted into the first relation of
-[§9.7](#97-port-voltages-and-currents-with-the-beam), they give
-
-$$
-\begin{aligned}
-\mathbf{b} &= \mathbf{S}\,\mathbf{a} + \mathbf{k}\, i, \\
-\mathbf{S} &= \mathbf{Z}_{\mathrm{ref}}^{1/2}(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}(\mathbf{Z} - \mathbf{Z}_{\mathrm{ref}})\,\mathbf{Z}_{\mathrm{ref}}^{-1/2}, \\
-\mathbf{k} &= \mathbf{Z}_{\mathrm{ref}}^{1/2}(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}\mathbf{k}_Z .
-\end{aligned}
-$$
-
-$\mathbf{S}$ is the matrix of [§5.3](s_parameters.md#53-z-to-s-conversion): both forms equal
-$\mathbb{1} - 2\,\mathbf{Z}_{\mathrm{ref}}^{1/2}(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}\mathbf{Z}_{\mathrm{ref}}^{1/2}$,
-with $\mathbb{1}$ the identity. In the second relation,
-$\mathbf{I} = \mathbf{Z}_{\mathrm{ref}}^{-1/2}\bigl[(\mathbb{1} - \mathbf{S})\,\mathbf{a} - \mathbf{k}\, i\bigr]$ and
-$\mathbf{Z}_{\mathrm{ref}}^{-1/2}(\mathbb{1} - \mathbf{S}) = 2\,(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}\mathbf{Z}_{\mathrm{ref}}^{1/2}$,
-hence
-
-$$
-\begin{aligned}
-v &= \mathbf{h}\,\mathbf{a} + z_b\, i, \\
-\mathbf{h} &= 2\,\mathbf{h}_Z\,(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}\mathbf{Z}_{\mathrm{ref}}^{1/2}, \\
-z_b &= z_{oc} - \mathbf{h}_Z\,(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}\mathbf{k}_Z .
-\end{aligned}
-$$
-
-Together (eq. 1):
-
-$$
-\begin{bmatrix}\mathbf{b}\\ v\end{bmatrix} = \tilde{\mathbf{S}}\begin{bmatrix}\mathbf{a}\\ i\end{bmatrix},
-\qquad
-\tilde{\mathbf{S}} = \begin{bmatrix}\mathbf{S} & \mathbf{k}\\ \mathbf{h} & z_b\end{bmatrix} .
-$$
-
-With no incident waves ($\mathbf{a} = 0$) every port mode in $\mathbf{B}$ is terminated in its
-reference impedance, $\mathbf{I} = -(\mathbf{Z} + \mathbf{Z}_{\mathrm{ref}})^{-1}\mathbf{k}_Z\, i$. Then
-$\mathbf{b} = \mathbf{k}\,i$ are the waves the beam sends into the ports and $v = z_b\, i$: $z_b$ is the
-beam impedance of the matched structure, and $\mathbf{h}$ the beam voltage of an incoming wave. A
-mode that is not carried in $\mathbf{B}$ sees an open port, a magnetic wall
-([§2](variational.md)). Modes that the beam does not excite have zero entries in $\mathbf{k}_Z$ and
-$\mathbf{h}_Z$; for a beam on the axis of a rotationally symmetric structure, only the
-azimuthally symmetric modes ($\mathrm{TM}_{0n}$) couple.
-
-## 9.9 Concatenation of Segments
-
-Two segments with matrices $\tilde{\mathbf{S}}_1$ and $\tilde{\mathbf{S}}_2$ are joined at a cut, where
-port 2 of segment 1 meets port 1 of segment 2 (eq. 11–36). Both faces carry the same port modes
-with the same sign convention ([§3.1](ports.md#31-port-eigenvalue-problems),
-[§7](concatenation.md)). Each segment's beam quantities refer to its own coordinate, with $z = 0$
-at its entrance; segment 2 begins at $z = z_r$. Unlike [§7](concatenation.md), the segments are
-joined through their scattering matrices.
-
-Stacked, the two segments are
-$\bigl[\mathbf{b}_{\text{blk}};\, \mathbf{v}_{\text{blk}}\bigr] = \tilde{\mathbf{S}}_R\,\bigl[\mathbf{a}_{\text{blk}};\, \mathbf{i}_{\text{blk}}\bigr]$
-with $\tilde{\mathbf{S}}_R = \mathrm{diag}(\tilde{\mathbf{S}}_1, \tilde{\mathbf{S}}_2)$,
-$\mathbf{i}_{\text{blk}} = (i_1, i_2)$ and $\mathbf{v}_{\text{blk}} = (v_1, v_2)$. A permutation
-$\mathbf{P}$ orders the entries into the internal port modes (the two faces of the cut), the
-external port modes and the two beam entries:
-
-$$
-\mathbf{G} = \mathbf{P}\,\tilde{\mathbf{S}}_R\,\mathbf{P}^T =
-\begin{bmatrix}\mathbf{G}_{11} & \mathbf{G}_{12}\\ \mathbf{G}_{21} & \mathbf{G}_{22}\end{bmatrix},
-\qquad
-\begin{bmatrix}\mathbf{b}_{\text{int}}\\ \mathbf{b}_r\end{bmatrix} = \mathbf{G}\begin{bmatrix}\mathbf{a}_{\text{int}}\\ \mathbf{a}_r\end{bmatrix},
-$$
-
-with $\mathbf{a}_r = [\mathbf{a}_{\text{ext}};\, i_1;\, i_2]$ and
-$\mathbf{b}_r = [\mathbf{b}_{\text{ext}};\, v_1;\, v_2]$. At the cut, the wave leaving one face is the
-wave entering the other, mode by mode:
-
-$$
-\mathbf{a}_{\text{int}} = \mathbf{F}\,\mathbf{b}_{\text{int}}, \qquad
-\mathbf{F} = \begin{bmatrix}\mathbf{0} & \mathbb{1}\\ \mathbb{1} & \mathbf{0}\end{bmatrix} = \mathbf{F}^{-1} .
-$$
-
-With $\mathbf{F}\,\mathbf{a}_{\text{int}} = \mathbf{b}_{\text{int}} = \mathbf{G}_{11}\mathbf{a}_{\text{int}} + \mathbf{G}_{12}\mathbf{a}_r$,
-the internal waves are eliminated:
-
-$$
-\mathbf{a}_{\text{int}} = (\mathbf{F} - \mathbf{G}_{11})^{-1}\mathbf{G}_{12}\,\mathbf{a}_r, \qquad
-\mathbf{b}_r = \bigl(\mathbf{G}_{22} + \mathbf{G}_{21}(\mathbf{F} - \mathbf{G}_{11})^{-1}\mathbf{G}_{12}\bigr)\,\mathbf{a}_r .
-$$
-
-The beam is one current that reaches segment 2 later (eq. 26). In segment 2's coordinate
-$z' = z - z_r$ its current is $i\,e^{-jk_b z_r}e^{-jk_b z'}$, and the voltage $v_2$ measured there is
-$e^{jk_b z_r}v_2$ in the global coordinate:
-
-$$
-\begin{bmatrix} i_1\\ i_2\end{bmatrix} = \mathbf{d}\; i, \qquad
-v = v_1 + e^{j\psi}\,v_2 = \mathbf{d}^H\begin{bmatrix} v_1\\ v_2\end{bmatrix}, \qquad
-\mathbf{d} = \begin{bmatrix}1\\ e^{-j\psi}\end{bmatrix}, \qquad
-\psi = k_b z_r = \frac{\omega z_r}{v_b} .
-$$
-
-With $\mathbf{T} = \mathrm{diag}(\mathbb{1}_{\text{ext}}, \mathbf{d})$,
-$\mathbf{a}_r = \mathbf{T}\,[\mathbf{a}_{\text{ext}};\, i]$ and
-$[\mathbf{b}_{\text{ext}};\, v] = \mathbf{T}^H\mathbf{b}_r$, so the joined structure has
-
-$$
-\boxed{
-\tilde{\mathbf{S}} = \mathbf{T}^H\bigl(\mathbf{G}_{22} + \mathbf{G}_{21}(\mathbf{F} - \mathbf{G}_{11})^{-1}\mathbf{G}_{12}\bigr)\,\mathbf{T}
-}
-$$
-
-Without port modes at the cut the coupling term is absent and the beam impedances add,
-$z_b = z_{b,1} + z_{b,2}$. The modes at the cut carry the interaction between the segments.
+**The port modes.** The beam column also excites the port modes, and their termination acts back
+on the beam: short-circuited port modes give $z_{sc}$, and matched ones $z_b$, in place of
+$z_{oc}$. [Section 10](generalised_matrices.md) treats the port modes and the beam together, with
+the beam as one more port.
 
 ## Symbols
 
@@ -536,12 +424,11 @@ $z_b = z_{b,1} + z_{b,2}$. The modes at the cut carry the interaction between th
 | $\mathbf{E}^{free}$, $\mathbf{H}^{free}$, $\Phi^{free}$ | the beam's field in the unbounded reference medium, and its potential |
 | $\Phi_p$, $\mathbf{E}^{inc}$, $\mathbf{H}^{inc}$ | potential and field of the beam in the pipe of port $p$ ($\varepsilon_p$, $\mu_p$, $\kappa_p$) |
 | $\Phi_p^{reg}$, $\mathbf{E}^{reg}_t$ | smooth part of the port potential and its transverse field |
-| $\mathbf{E}_s$ | scattered field $\mathbf{E} - \mathbf{E}^{free}$ |
-| $v$, $Z_\parallel$ | beam voltage, longitudinal impedance $-v/i$ |
-| $\mathbf{c}(\omega)$ | beam-voltage functional, $v = \mathbf{c}^T\mathbf{x}$ |
-| $\mathbf{k}_Z$, $\mathbf{h}_Z$, $z_{oc}$ | open-port coupling and beam impedance |
-| $\mathbf{k}$, $\mathbf{h}$, $z_b$, $\tilde{\mathbf{S}}$ | matched coupling, beam impedance and generalised scattering matrix |
-| $\mathbf{G}$, $\mathbf{F}$, $\mathbf{d}$, $\mathbf{T}$ | permuted block matrix, cut connection, beam delay, beam projection (concatenation) |
+| $\mathbf{E}_s$, $\mathbf{e}$ | scattered field $\mathbf{E} - \mathbf{E}^{free}$, and its coefficients |
+| $v$, $Z_\parallel$ | beam voltage, longitudinal impedance $v/i$ |
+| $\mathbf{c}(\omega)$ | beam-voltage functional, $v = \mathbf{c}^T\mathbf{e}$ |
+| $\hat{\mathbf{f}}(\omega)$ | the beam's load per unit beam current |
+| $\mathbf{e}_s$, $z_{oc}$ | beam column, and its beam impedance with every port mode open |
 
 ## References
 
@@ -567,4 +454,4 @@ $z_b = z_{b,1} + z_{b,2}$. The modes at the cut carry the interaction between th
 
 ---
 
-**Next:** [10. Model order reduction with the beam](beam_reduction.md)
+**Next:** [10. Generalised matrices](generalised_matrices.md)

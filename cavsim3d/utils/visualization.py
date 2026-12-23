@@ -2,10 +2,11 @@
 
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.colors import Normalize
 from typing import Optional, Dict, List, Tuple, Union, Any
-import scipy.sparse as sp
 import inspect
+
+import cavsim3d.utils.printing as pr
+from cavsim3d.utils.views import table
 
 
 def draw(obj, *args, **kwargs) -> None:
@@ -24,39 +25,6 @@ def draw(obj, *args, **kwargs) -> None:
     from ngsolve.webgui import Draw
     from cavsim3d.geometry.base import _display_webgui_fallback
     _display_webgui_fallback(Draw(obj, *args, **kwargs))
-
-
-def spy_colored(
-        A,
-        cmap: str = 'viridis',
-        markersize: int = 10,
-        ax: Optional[plt.Axes] = None,
-        title: str = "Sparse Matrix Pattern"
-) -> plt.Axes:
-    """Visualize sparse matrix with colors representing magnitude."""
-    A = sp.coo_matrix(A)
-
-    if ax is None:
-        fig, ax = plt.subplots(figsize=(8, 8))
-
-    values = np.abs(A.data)
-    norm = Normalize(vmin=values.min(), vmax=values.max())
-
-    sc = ax.scatter(
-        A.col, A.row,
-        marker='s', c=values, s=markersize,
-        cmap=cmap, norm=norm
-    )
-
-    ax.invert_yaxis()
-    ax.set_aspect('equal', adjustable='box')
-    ax.set_title(title)
-    ax.set_xlabel("Column")
-    ax.set_ylabel("Row")
-
-    plt.colorbar(sc, ax=ax, label="|Value|")
-
-    return ax
 
 
 class DataExtractor:
@@ -289,22 +257,6 @@ class DataExtractor:
         raise TypeError(f"Unsupported source type: {type(source)}")
 
     @staticmethod
-    def get_n_ports(source: Any) -> int:
-        """Get number of ports from source."""
-        source_type = DataExtractor.get_source_type(source)
-
-        if source_type == 'analytical':
-            return 2
-        elif source_type == 'solver':
-            return source.n_ports
-        elif source_type == 'dict':
-            if 'n_ports' in source:
-                return source['n_ports']
-            elif 'Z' in source and isinstance(source['Z'], np.ndarray):
-                return source['Z'].shape[1]
-            return 2
-
-    @staticmethod
     def get_frequencies(source: Any) -> np.ndarray:
         """Get frequency array from source."""
         source_type = DataExtractor.get_source_type(source)
@@ -409,7 +361,9 @@ class DataExtractor:
             return None
 
         except Exception as e:
-            print(f"Warning: Could not extract resonant frequencies: {e}")
+            pr.warning("The resonant frequencies of this model cannot be read",
+                       context=DataExtractor.get_label(source), exc=e,
+                       note="It is left out of the comparison.")
             return None
 
 
@@ -767,24 +721,9 @@ class EigenfrequencyPlotter:
             min_eigenvalue: float = 1.0
     ) -> None:
         """Print eigenfrequency comparison table."""
-        print("\n" + "=" * 80)
-        print(f"Eigenfrequency Comparison (first {n_modes} modes)")
-        print("=" * 80)
-
-        # Build header
-        header = f"{'Mode':<6}"
-        if analytical is not None:
-            header += f"{'Analytical':<15}"
-
-        for idx, source in enumerate(sources):
-            label = labels[idx] if labels and idx < len(labels) else DataExtractor.get_label(source)
-            header += f"{label:<15}"
-
-        if analytical is not None and len(sources) > 0:
-            header += f"{'Error (%)':<12}"
-
-        print(header)
-        print("-" * 80)
+        headers = (['mode'] + (['analytical [GHz]'] if analytical is not None else [])
+                   + [f"{labels[i] if labels and i < len(labels) else DataExtractor.get_label(s)}"
+                      " [GHz]" for i, s in enumerate(sources)])
 
         # Get analytical frequencies (limited to n_modes)
         anal_freqs = None
@@ -809,156 +748,21 @@ class EigenfrequencyPlotter:
                 freqs = freqs[:n_modes]
             all_freqs.append(freqs if freqs is not None else np.array([]))
 
-        # Print rows
+        if anal_freqs is not None and all_freqs:
+            headers.append('error [%]')            # of the first source
+        rows = []
         for i in range(n_modes):
-            row = f"{i:<6}"
-
-            if anal_freqs is not None and i < len(anal_freqs):
-                row += f"{anal_freqs[i] / 1e9:<15.4f}"
-            elif anal_freqs is not None:
-                row += f"{'N/A':<15}"
-
-            errors = []
-            for freqs in all_freqs:
-                if i < len(freqs):
-                    row += f"{freqs[i] / 1e9:<15.4f}"
-                    if anal_freqs is not None and i < len(anal_freqs):
-                        err = abs(freqs[i] - anal_freqs[i]) / anal_freqs[i] * 100
-                        errors.append(err)
-                else:
-                    row += f"{'N/A':<15}"
-
-            if errors:
-                row += f"{errors[0]:<12.2f}"
-
-            print(row)
-
-        print("=" * 80)
-
-
-class WaveImpedancePlotter:
-    """Plotting utilities for wave impedance visualization."""
-
-    def __init__(self, figsize: Tuple[int, int] = (10, 5)):
-        self.figsize = figsize
-        self.fig = None
-        self.ax = None
-
-    def setup_figure(self) -> Tuple[plt.Figure, plt.Axes]:
-        self.fig, self.ax = plt.subplots(figsize=self.figsize)
-        return self.fig, self.ax
-
-    def plot_comparison(
-        self,
-        frequencies: np.ndarray,
-        analytical: Any,
-        solver: Any = None,
-        title: str = 'TE₁₀ Wave Impedance',
-        ylim: Tuple[float, float] = (-500, 1500),
-        show: bool = True
-    ) -> plt.Axes:
-        """Plot comparison of analytical and numerical wave impedance."""
-        if self.ax is None:
-            self.setup_figure()
-
-        freq_ghz = frequencies / 1e9
-        ax = self.ax
-
-        Zw_analytical = analytical.wave_impedance(frequencies)
-        ax.plot(freq_ghz, np.real(Zw_analytical), 'b-', label='Analytical Re(Zw)', lw=2)
-        ax.plot(freq_ghz, np.imag(Zw_analytical), 'b--', label='Analytical Im(Zw)', lw=2)
-
-        if solver is not None and hasattr(solver, 'port_solver'):
-            port = solver.ports[0]
-            Zw_numerical = np.array([
-                solver.port_solver.get_port_wave_impedance(port, 0, f)
-                for f in frequencies
-            ])
-            ax.plot(freq_ghz, np.real(Zw_numerical), 'ro', label='Numerical Re(Zw)', ms=4)
-            ax.plot(freq_ghz, np.imag(Zw_numerical), 'gs', label='Numerical Im(Zw)', ms=4)
-
-        ax.axhline(377, color='gray', linestyle=':', label='η₀ = 377 Ω')
-        ax.axvline(analytical.fc / 1e9, color='green', linestyle='--',
-                   label=f'fc = {analytical.fc / 1e9:.3f} GHz')
-
-        ax.set_xlabel('Frequency (GHz)')
-        ax.set_ylabel('Wave Impedance (Ω)')
-        ax.set_title(title)
-        ax.legend()
-        ax.grid(True, alpha=0.3)
-        if ylim:
-            ax.set_ylim(ylim)
-
-        plt.tight_layout()
-
-        if show:
-            plt.show()
-
-        return ax
-
-
-class ConvergencePlotter:
-    """Plotting utilities for convergence studies."""
-
-    @staticmethod
-    def plot_singular_values(
-        source: Any,
-        domain: str = None,
-        ax: Optional[plt.Axes] = None,
-        title: str = 'Singular Value Decay',
-        show: bool = True
-    ) -> plt.Axes:
-        """Plot singular value decay from ROM or concatenated system."""
-        if ax is None:
-            fig, ax = plt.subplots()
-
-        if hasattr(source, 'singular_values'):
-            sv_dict = source.singular_values
-            if isinstance(sv_dict, dict):
-                if domain is not None:
-                    singular_values = sv_dict[domain]
-                    title = f'{title} ({domain})'
-                else:
-                    for d, sv in sv_dict.items():
-                        ax.semilogy(sv / sv[0], 'o-', label=d)
-                    ax.set_xlabel('Index')
-                    ax.set_ylabel('Normalized Singular Value')
-                    ax.set_title(title)
-                    ax.legend()
-                    ax.grid(True, alpha=0.3)
-                    if show:
-                        plt.show()
-                    return ax
-            else:
-                singular_values = sv_dict
-        elif hasattr(source, '_singular_values'):
-            singular_values = source._singular_values
-        else:
-            raise ValueError("Source has no singular values")
-
-        sv_norm = singular_values / singular_values[0]
-        ax.semilogy(sv_norm, 'o-')
-
-        if hasattr(source, '_r'):
-            if isinstance(source._r, dict):
-                if domain:
-                    r = source._r[domain]
-                else:
-                    r = list(source._r.values())[0]
-            else:
-                r = source._r
-            ax.axvline(r - 0.5, color='r', linestyle='--', label=f'Truncation (r={r})')
-            ax.legend()
-
-        ax.set_xlabel('Index')
-        ax.set_ylabel('Normalized Singular Value')
-        ax.set_title(title)
-        ax.grid(True, alpha=0.3)
-
-        if show:
-            plt.show()
-
-        return ax
+            row = [i]
+            if analytical is not None:
+                row.append(f"{anal_freqs[i] / 1e9:.4f}"
+                           if anal_freqs is not None and i < len(anal_freqs) else '-')
+            row += [f"{f[i] / 1e9:.4f}" if i < len(f) else '-' for f in all_freqs]
+            if anal_freqs is not None and all_freqs:
+                known = i < len(anal_freqs) and i < len(all_freqs[0])
+                row.append(f"{abs(all_freqs[0][i] - anal_freqs[i]) / anal_freqs[i] * 100:.2f}"
+                           if known else '-')
+            rows.append(row)
+        table('Resonant frequencies', (f"first {n_modes} modes",), headers, rows)
 
 
 # === Convenience functions ===

@@ -23,7 +23,7 @@ the result objects, the parameter labels and the units.
 ports. Port modes are ordered port by port, and by mode within a port.
 
 `proj.fds.solve()` on a model of several parts solved per part returns per-domain results
-instead of `S` and `Z` (`Z_per_domain`, `S_per_domain`, `domain_port_map`); for a coupled
+(`Z_per_domain`, `S_per_domain`, `domain_port_map`), with `None` for `S` and `Z`; for a coupled
 (netlist) chain it returns `{'netlist_sections': [...]}`. The joined result comes from
 `concat.solve()`.
 
@@ -35,16 +35,18 @@ With a beam (`proj.add_beam()`), the dictionary also holds:
 
 | Key | Type | Content |
 |---|---|---|
-| `S_tilde` | complex array `[n_f, n_pm + n_path, n_pm + n_beam]` | generalised scattering matrix $\tilde{S} = [[S, k], [h, z_b]]$ |
-| `Z_tilde` | complex array, same layout | $\tilde{Z} = [[Z, k_Z], [h_Z, z_{oc}]]$ |
-| `tilde_labels` | (list, list) | row and column labels of both |
-| `S_tilde_per_domain`, `Z_tilde_per_domain` | dict | the same per part, for a model solved part by part |
+| `Z_tilde` | complex array `[n_f, n_pm + n_path, n_pm + n_beam]` | generalised impedance matrix $\tilde{Z} = [[Z, k_Z], [h_Z, z_{oc}]]$, every port mode open |
+| `S_csc` | complex array, same layout | CSC-BEAM matrix $\tilde{S}_{\mathrm{CSC}} = [[S, k], [h, z_b]]$, every port mode matched |
+| `S_tilde` | complex array `[n_f, n_pm + n_beam, n_pm + n_beam]` | generalised scattering matrix $\tilde{S}$: the beam with waves, dimensionless |
+| `Y_tilde` | complex array, same layout as `S_tilde` | generalised admittance matrix $\tilde{Y}$, every port mode and the beam port short-circuited |
+| `tilde_labels` | (list, list) | row and column labels of `Z_tilde` and `S_csc`; `S_tilde` and `Y_tilde` use the columns for both |
+| `S_csc_per_domain`, `Z_tilde_per_domain` | dict | the same per part, for a model solved part by part |
 
 ## Beams
 
 A beam is a line current of 1 A; every beam quantity is per ampere. The rows of
-$\tilde{S}$ and $\tilde{Z}$ are the port modes and then the voltage paths, the columns the
-port modes and then the beams. Every beam is also a path, and comes first:
+$\tilde{S}_{\mathrm{CSC}}$ and $\tilde{Z}$ are the port modes and then the voltage paths, the
+columns the port modes and then the beams. Every beam is also a path, and comes first:
 
 | Block | Meaning | Unit |
 |---|---|---|
@@ -53,7 +55,15 @@ port modes and then the beams. Every beam is also a path, and comes first:
 | $z_b$ (path rows, beam columns) | beam voltage per beam current, every port mode matched | Ω |
 | $k_Z$, $h_Z$, $z_{oc}$ | the same in $\tilde{Z}$, every port mode open (magnetic walls) | Ω |
 
-The longitudinal impedance is $Z_\parallel = -v/i = -z_b$.
+The beam voltage is $v = -\int E_z\,e^{jk_b z}\,\mathrm{d}z$, and the longitudinal impedance is
+$Z_\parallel = v/i = z_b$.
+
+$\tilde{S}$ and $\tilde{Y}$ treat each beam as a port with the current $i$ and the voltage
+$v$. They are square, over the port modes and the beams: a voltage path without current
+appears in $\tilde{Z}$ and $\tilde{S}_{\mathrm{CSC}}$ only. Every entry of $\tilde{S}$ is
+dimensionless, with the beam's waves referred to $R_b$ = `beam_zref` (376.73 Ω unless set on
+the result); every entry of $\tilde{Y}$ is in S. [§10](../theory/generalised_matrices.md) derives the
+four matrices and [§11](../theory/beam_conversions.md) converts between them.
 
 Accessors of a full-order result solved with a beam (`proj.fds.fom`, `proj.fds.foms[i]`),
 of a model joined from such results (`proj.fds.foms.concatenate()`, for glued parts and
@@ -63,18 +73,21 @@ of reduced parts joined with it (`proj.fds.foms.roms.concat`), after their `solv
 | Accessor | Returns |
 |---|---|
 | `has_beam` | True if the result has beam rows and columns |
-| `s_tilde`, `z_tilde` | the arrays above (a joined model derives $\tilde{Z}$ from $\tilde{S}$) |
-| `s_tilde_dict`, `z_tilde_dict` | the same keyed by label, plus `'frequencies'` |
+| `z_tilde`, `s_csc` | the arrays above (a joined model derives $\tilde{Z}$ from $\tilde{S}_{\mathrm{CSC}}$) |
+| `s_tilde`, `y_tilde` | $\tilde{S}$ and $\tilde{Y}$, converted from them when read |
+| `beam_zref` | $R_b$ of `s_tilde`, Ω; set it on the result to use another value |
+| `z_tilde_dict`, `s_csc_dict`, `s_tilde_dict`, `y_tilde_dict` | the same keyed by label, plus `'frequencies'` |
 | `tilde_labels`, `beam_names` | (rows, columns); label → beam or path name |
-| `beam_impedance(beam=None, path=None, ports='matched')` | $Z_\parallel$ per frequency, Ω: `-z_b`; `ports='open'`: `-z_oc`. `beam`, `path`: name or label; defaults: the first beam, read on its own line |
+| `beam_impedance(beam=None, path=None, ports='matched')` | $Z_\parallel$ per frequency, Ω: `z_b`; `ports='open'`: `z_oc`. `beam`, `path`: name or label; defaults: the first beam, read on its own line |
 | `transverse_impedance(plane='x', name='dipole', ports='matched')` | $Z_\perp$ per frequency, Ω/m, in one plane, from the beams of `proj.add_transverse_beams(d, name)`: $\frac{c}{\omega}\,[Z(+,+) - Z(+,-) - Z(-,+) + Z(-,-)]/(2d)^2$ |
 | `get_hom_power(current, beam=None)` | the power the beam leaves in each port mode, W, with `current` the peak amplitude of the beam current at each frequency of the result (an array, or a function of the frequencies in Hz): `{'frequencies', 'P_lines': {label: W per frequency}, 'P_mode': {label: W}, 'P_port': {port number: W}, 'P_total': W}` |
 | `beam_field(i, beam=None, total=True)` | the beam's field at sample `i`: $E_s + E^{free}$ as a CoefficientFunction, or (`total=False`) the scattered field $E_s$ as a GridFunction (full-order results only) |
-| `plot_s_tilde()`, `plot_z_tilde()`, `plot_beam_impedance()` | plots, arguments as `plot_s()` |
+| `plot_z_tilde()`, `plot_s_csc()`, `plot_s_tilde()`, `plot_beam_impedance()` | plots, arguments as `plot_s()` |
 
 Labels: port modes as below, beams and paths `'b(1)'`, `'b(2)'`, ... in the order of
-`proj.beam_paths`. Keys are excitation first: `'b(1)b(1)'` is $z_b$, `'b(1)2(1)'` is $k$ from
-beam 1 into port 2 mode 1, `'1(1)b(2)'` is $h$ from port 1 mode 1 onto path 2.
+`proj.beam_paths`. Keys are excitation first: in `s_csc_dict`, `'b(1)b(1)'` is $z_b$,
+`'b(1)2(1)'` is $k$ from beam 1 into port 2 mode 1, `'1(1)b(2)'` is $h$ from port 1 mode 1 onto
+path 2.
 
 $k$ and $h$ carry the beam's phase $e^{\mp j k_b s}$ along the main axis, with $s$ measured in
 the model's frame; for repeated or imported parts, that is the frame of the first part.
@@ -85,13 +98,16 @@ $z_b$ does not depend on it.
 
 | Object | Holds | Created by |
 |---|---|---|
-| `proj.fds.fom` | full-order result of a single part (or of a whole mesh) | `proj.fds.solve()` |
+| `proj.fds.fom` | full-order result of a single part, or of several solved in one piece | `proj.fds.solve()`; several parts: `proj.fds.solve(per_domain=False)` |
 | `proj.fds.foms` | one full-order result per part or domain | `proj.fds.solve()` on several parts |
 | `proj.fds.fom.rom` | reduced model | `fom.reduce(tol)` |
 | `proj.fds.foms.roms` | one reduced model per part | `foms.reduce(tol)` |
 | `proj.fds.foms.roms.concat` | joined model | `roms.concatenate()` |
 | `proj.fds.foms.concat` | joined model at the full-order frequencies (glued parts; with a beam, also repeated or imported parts) | `foms.concatenate()` |
 | `concat.rom` | reduced joined model | `concat.reduce(tol)` |
+
+A project of several glued parts holds `fom` and `foms` side by side when both were solved for
+the same request.
 
 Each has `frequencies` (Hz), `S_dict`, `Z_dict`, `plot_s()`, `plot_z()`, `compare_s()`,
 `compare_z()`. After reopening a project, each is loaded from disk on first access.
@@ -101,6 +117,10 @@ the others are numbered part by part, in each part's own port order.
 `concat.print_port_map()` prints which part (a copy of a repeated part is
 `<name>_<copy>`) and which of its own ports each one is; `concat.port_map()` returns the
 same as a list of dictionaries.
+
+`print(res)` lists what the dictionary of a solve holds, and `print(proj.fds.fom)` (or any
+other result object) what it holds and what can be called on it. In a notebook, the name on
+the last line of a cell does the same.
 
 ## Parameter labels
 

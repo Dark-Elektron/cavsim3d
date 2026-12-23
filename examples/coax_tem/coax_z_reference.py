@@ -25,8 +25,6 @@ class Coax(BaseGeometry):
         for f in self.geo.faces:
             if f.name not in ("port1","port2"): f.name = "default"
         self.geo.mat("vacuum"); self.bc = "default"
-    @property
-    def supports_analytical(self): return False
 
 proj = EMProject(name="coaxz", base_dir=tempfile.mkdtemp(prefix="coaxz_"), overwrite=True)
 proj.geometry = Coax()

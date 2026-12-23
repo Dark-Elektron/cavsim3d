@@ -43,10 +43,6 @@ class Coax(BaseGeometry):
         self.geo.mat("vacuum")
         self.bc = "default"
 
-    @property
-    def supports_analytical(self):
-        return False
-
 
 def main(maxh=0.0008, shift_factor=1.0):
     geo = Coax(maxh=maxh)
@@ -72,8 +68,8 @@ def main(maxh=0.0008, shift_factor=1.0):
     with TaskManager():
         a.Assemble(); m.Assemble()
 
-    A = sp.csr_matrix(a.mat.CSR())
-    M = sp.csr_matrix(m.mat.CSR())
+    A = sp.csr_matrix(a.mat.CSR(), shape=(a.mat.height, a.mat.width))
+    M = sp.csr_matrix(m.mat.CSR(), shape=(m.mat.height, m.mat.width))
     n = A.shape[0]
     print(f"matrix size {A.shape}, fes.ndof={fes.ndof}")
 

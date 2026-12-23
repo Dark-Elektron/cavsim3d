@@ -1,22 +1,20 @@
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Tuple, Literal, Any
+import re
+from typing import Dict, List, Optional, Tuple, Literal, Any, Union
 import numpy as np
 import hashlib
 import json
 import shutil
-import warnings
 from pathlib import Path
 from datetime import datetime
 from ngsolve import Mesh, BND, Integrate, specialcf
 from netgen.occ import OCCGeometry, X, Y, Z
 from ngsolve.webgui import Draw
 
-from .component_registry import (
-    TaggableMixin, ComputeMethod, 
-    get_global_cache, CachedSolution
-)
 import cavsim3d.utils.printing as pr
-from cavsim3d.utils.names import is_port_name
+import cavsim3d.utils.progress as live
+from cavsim3d.utils.io_utils import json_default
+from cavsim3d.utils.names import is_port_name, region_pattern
 
 
 MATERIAL_DEFAULTS = {"eps_r": 1.0, "mu_r": 1.0, "sigma": 0.0, "tan_delta": 0.0}
@@ -154,27 +152,15 @@ def _curve_with_fallback(mesh, order: int, known: Optional[int] = None, shape=No
             mesh.Curve(k)
         except Exception:
             continue
-        warnings.warn(
-            f"Curving the mesh to order {order} failed ({error}); it is curved to "
-            f"order {k} instead.{_sliver_note(shape)} Pass curve_order={k} to "
-            f"generate_mesh() to ask for that directly.", UserWarning, stacklevel=3)
+        pr.warning(f"Curving the mesh to order {order} failed: it is curved to order {k}",
+                   exc=error, note=_sliver_note(shape).strip(),
+                   hint=f"Pass `curve_order={k}` to `generate_mesh()` to ask for that directly.")
         return k
     raise error
 
 
-class BaseGeometry(ABC, TaggableMixin):
-    """
-    Abstract base class for all geometries with tagging support.
-    
-    Attributes
-    ----------
-    tag : ComponentTag
-        Unique identifier for this component configuration
-    compute_method : ComputeMethod
-        Method for computing solution (NUMERIC, ANALYTICAL, SEMI_ANALYTICAL)
-    custom_tag : str
-        User-defined tag for identification
-    """
+class BaseGeometry(ABC, pr.Viewable):
+    """Abstract base class for all geometries."""
 
     _AXIS_MAP = {'X': X, 'Y': Y, 'Z': Z}
     _AXIS_ORDER = ['X', 'Y', 'Z']
@@ -186,11 +172,6 @@ class BaseGeometry(ABC, TaggableMixin):
         self._bc_explicitly_set = False
         self._ports = None
         self._boundaries = None
-        
-        # Tagging (from TaggableMixin)
-        self._tag = None
-        self._custom_tag = None
-        self._compute_method = ComputeMethod.NUMERIC
 
         # History system (unified across all geometry types)
         self._history: List[dict] = []
@@ -271,8 +252,7 @@ class BaseGeometry(ABC, TaggableMixin):
                 if refined_max['face'] is not None: extreme_max = refined_max
 
         except Exception as e:
-            print(f"  [Warning] get_extreme_faces Exception: {e}")
-            pass
+            pr.debug(f"end faces along {axis} not found: {e}")
             
         result = {}
         if extreme_min['face']:
@@ -288,8 +268,14 @@ class BaseGeometry(ABC, TaggableMixin):
         """
         extremes = self.get_extreme_faces(axis)
         if 'min' in extremes and 'max' in extremes:
-            return (extremes['min'][0], extremes['max'][0])
-            
+            lo, hi = extremes['min'][0], extremes['max'][0]
+            if hi - lo > 1e-4:
+                return (lo, hi)
+            # one flat end only, such as a cap: the other end is where the shape ends
+            idx = 'XYZ'.index(axis.upper())
+            low, high = (float(b[idx]) for b in self.geo.bounding_box)
+            return (lo, high) if lo - low < high - lo else (low, lo)
+
         # Fallback to general bounding box
         if self.geo is None:
             return (0.0, 1.0)
@@ -312,21 +298,30 @@ class BaseGeometry(ABC, TaggableMixin):
         if self.geo is None:
             self.build()
 
-        if maxh:
-            self._warn_if_maxh_non_binding(maxh)
-            self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(maxh=maxh, curvaturesafety=curvaturesafety))
-        else:
-            self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(curvaturesafety=curvaturesafety))
+        with live.progress('Mesh', getattr(self, '_mesh_subject', '')
+                           or type(self).__name__) as run:
+            run.stage('volume mesh')
+            if maxh:
+                self._warn_if_maxh_non_binding(maxh)
+                self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(
+                    maxh=maxh, curvaturesafety=curvaturesafety))
+            else:
+                self.mesh = Mesh(OCCGeometry(self.geo).GenerateMesh(
+                    curvaturesafety=curvaturesafety))
 
-        # a replayed mesh starts at the order it reached when it was made
-        known, self._curve_order_known = getattr(self, '_curve_order_known', None), None
-        self.curve_order = _curve_with_fallback(self.mesh, curve_order, known=known,
-                                                shape=self.geo)
-        self.curve_order_requested = curve_order
+            # a replayed mesh starts at the order it reached when it was made
+            known, self._curve_order_known = getattr(self, '_curve_order_known', None), None
+            run.stage('curving')
+            self.curve_order = _curve_with_fallback(self.mesh, curve_order, known=known,
+                                                    shape=self.geo)
+            self.curve_order_requested = curve_order
+            self._mesh_summary = (f"{self.mesh.ne:,} elements",
+                                  f"maxh {maxh:g} m" if maxh else '',
+                                  f"curve order {self.curve_order}")
+            run.summary(*self._mesh_summary)
         # Port/boundary lists are cached from the mesh; a new mesh invalidates them.
         self._ports = None
         self._boundaries = None
-        self.invalidate_tag()  # Mesh changed
 
         self._record('generate_mesh', maxh=maxh, curve_order=curve_order,
                      curvaturesafety=curvaturesafety, curve_order_reached=self.curve_order)
@@ -345,11 +340,9 @@ class BaseGeometry(ABC, TaggableMixin):
         except Exception:
             return
         if extent > 0 and maxh > 2 * extent:
-            warnings.warn(
-                f"maxh={maxh:g} m is larger than the geometry (largest extent "
-                f"{extent:.4g} m) and will not constrain the mesh. maxh is in "
-                f"metres -- did you mean {maxh * 1e-3:g} (i.e. {maxh:g} mm)?",
-                UserWarning, stacklevel=3)
+            pr.warning(f"maxh={maxh:g} m is larger than the geometry: it does not limit the mesh",
+                       context=f"largest extent {extent:.4g} m",
+                       hint=f"maxh is in metres: `maxh={maxh * 1e-3:g}` is {maxh:g} mm.")
 
     # === Materials ===
 
@@ -382,7 +375,6 @@ class BaseGeometry(ABC, TaggableMixin):
             cfg[key] = d
         self._materials = cfg
         self._record('set_materials', material_config=material_config)
-        self.invalidate_tag()
         return self
 
     def get_material(self, domain_name: str) -> dict:
@@ -419,6 +411,9 @@ class BaseGeometry(ABC, TaggableMixin):
             self.generate_mesh(maxh=entry.get('maxh'),
                                curve_order=entry.get('curve_order', 3),
                                curvaturesafety=entry.get('curvaturesafety', 2))
+            return True
+        if op == 'define_ports':
+            self.define_ports(**(entry.get('sides') or {}))
             return True
         if op == 'set_local_mesh_refinement':
             self.set_local_mesh_refinement(entry['pattern'], entry['maxh'])
@@ -495,8 +490,12 @@ class BaseGeometry(ABC, TaggableMixin):
                 pass
 
         self.mesh = None  # invalidate
-        print(f"Local mesh refinement maxh={maxh} applied to "
-              f"{n_faces} face(s) and {n_solids} solid(s) matching '{pattern}'")
+        if n_faces or n_solids:
+            live.line('Local mesh size', '', f"maxh {maxh:g} m", f"'{pattern}'",
+                      pr.plural(n_faces, 'face') if n_faces else '',
+                      pr.plural(n_solids, 'solid') if n_solids else '')
+        else:
+            pr.warning(f"No face or solid is named '{pattern}': the mesh size is unchanged")
         self._record('set_local_mesh_refinement', pattern=pattern, maxh=maxh)
         return self
 
@@ -542,33 +541,153 @@ class BaseGeometry(ABC, TaggableMixin):
         """Number of ports."""
         return len(self.ports)
 
-    # === Caching helpers ===
-    
-    def get_cached_solution(self) -> Optional[CachedSolution]:
-        """Get cached solution if available."""
-        return get_global_cache().get(self.tag)
-    
-    def has_cached_solution(self) -> bool:
-        """Check if a cached solution exists."""
-        return self.tag in get_global_cache()
-    
-    def cache_solution(self, solution_data: Any, **metadata) -> None:
-        """Store a solution in the cache."""
-        get_global_cache().store(
-            self.tag,
-            solution_data,
-            self.compute_method,
-            **metadata
-        )
+    # === Ports ===
 
-    # === Keep all other methods from the original base.py ===
-    # (define_ports, validate_boundaries, get_boundary_normal, etc.)
-    
-    def define_ports(self, **kwargs) -> 'BaseGeometry':
-        """Define port faces by axis position."""
-        # [Same implementation as before]
-        # ...
-        self.invalidate_tag()  # Ports changed
+    _SIDES = ('xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax')
+
+    def _outer_faces(self) -> Tuple[list, list]:
+        """The faces of the solid as ``(outer, between)``: those that bound one
+        solid, and those two solids share."""
+        solids = list(getattr(self.geo, 'solids', None) or []) or [self.geo]
+        count = {}
+        for solid in solids:
+            for face in solid.faces:
+                count[face] = count.get(face, 0) + 1
+        return [f for f, n in count.items() if n == 1], [f for f, n in count.items() if n > 1]
+
+    @staticmethod
+    def _apertures(faces: list) -> List[list]:
+        """Group faces that touch (share an edge), ordered by position."""
+        groups = []
+        for face in faces:
+            edges = set(face.edges)
+            touching = [g for g in groups if g[1] & edges]
+            for g in touching:
+                groups.remove(g)
+            groups.append(([face] + [f for g in touching for f in g[0]],
+                           edges.union(*(g[1] for g in touching))))
+        return sorted((g[0] for g in groups),
+                      key=lambda g: tuple(round(v, 7) for v in min(tuple(f.center) for f in g)))
+
+    def _side_apertures(self, side: str, outer: list) -> List[list]:
+        """The flat openings in the end plane of a side such as ``'zmin'``."""
+        axis, last = 'xyz'.index(side[0]), side.endswith('max')
+        spans = {f: (f.bounding_box[0][axis], f.bounding_box[1][axis]) for f in outer}
+        lo, hi = min(s[0] for s in spans.values()), max(s[1] for s in spans.values())
+        tol = max(1e-4 * (hi - lo), 5e-7)          # OCC pads its boxes by 1e-7 m
+        end = hi if last else lo
+        return self._apertures([f for f, (a, b) in spans.items()
+                                if abs(a - end) < tol and abs(b - end) < tol])
+
+    @pr.chainable
+    def define_ports(self, **sides: Union[bool, str]) -> 'BaseGeometry':
+        """Make the flat end faces of the model its ports, and the rest its walls.
+
+        Call :meth:`generate_mesh` afterwards: the mesh is dropped when the ports
+        or walls change, and the next solve uses the new one.
+
+        Parameters
+        ----------
+        xmin, xmax, ymin, ymax, zmin, zmax : bool or str
+            The ends of the model that are ports.  ``True`` numbers the port
+            (``port1``, ``port2``, ... in the order of this list); a string is its
+            name, which starts with ``'port'``.  Several separate openings in one
+            end plane are numbered one by one.
+
+        The sides given are all the external ports: any other becomes a wall.  Ports
+        between two solids (cuts) stay.  Without a side, the ports stay as they are
+        and only the walls are set.
+
+        Outer faces without a name become conducting walls (``'default'``).  Where the
+        geometry says which faces conduct (``geo.bc``), other named faces stay as they
+        are, such as the open sides of a :class:`MicrostripLine`; where it does not,
+        every outer face that is no port conducts.
+
+        A port is one opening filled with one material.  For a microstrip or stripline,
+        which hold several, see ``docs/how-to/microstrip.md``; faces named per material
+        (``port1_substrate``, ``port1_air``) keep that part of their names.
+
+        >>> geo.define_ports(zmin=True, zmax=True)
+        >>> geo.define_ports(xmin='port_in', xmax='port_out')
+        >>> geo.generate_mesh(maxh=0.01)
+        """
+        unknown = sorted(set(sides) - set(self._SIDES))
+        if unknown:
+            raise TypeError(f"define_ports: unknown side {pr.listed(unknown)}; "
+                            f"use {pr.listed(self._SIDES, 'or')}.")
+        sides = {s: sides[s] if isinstance(sides[s], str) else True
+                 for s in self._SIDES if s in sides and (isinstance(sides[s], str) or sides[s])}
+        given = [n for n in sides.values() if isinstance(n, str)]
+        for name in given:
+            if not is_port_name(name):
+                raise ValueError(f"define_ports: the name of a port starts with 'port', "
+                                 f"got {name!r}.")
+        if self.geo is None:
+            self.build()
+
+        outer, between = self._outer_faces()
+        taken = {f.name for f in between if is_port_name(f.name)}
+        repeated = sorted({n for n in given if given.count(n) > 1 or n in taken})
+        if repeated:
+            raise ValueError(f"define_ports: the name {pr.listed(repeated)} is used twice.")
+
+        # Decide every name before changing any, so that an error changes nothing
+        ports, taken, number = {}, taken | set(given), 1
+        for side, wanted in sides.items():
+            openings = self._side_apertures(side, outer)
+            if not openings:
+                raise ValueError(
+                    f"define_ports: there is no flat face at {side}. For a CAD import, "
+                    "`geo.list_planar_faces()` lists the flat faces and `geo.assign_ports()` "
+                    "names them.")
+            if isinstance(wanted, str) and len(openings) > 1:
+                raise ValueError(f"define_ports: {side} has {len(openings)} separate openings, "
+                                 f"which cannot share the name {wanted!r}: use {side}=True.")
+            for faces in openings:
+                if any(f in ports for f in faces):
+                    raise ValueError(f"define_ports: {side} is the same face as another side.")
+                name = wanted
+                if name is True:
+                    while f'port{number}' in taken:
+                        number += 1
+                    name = f'port{number}'
+                    taken.add(name)
+                # one name per material (port1_air, port1_substrate) stays so
+                parts = {f: f.name.partition('_')[2] if is_port_name(f.name) else ''
+                         for f in faces}
+                split = all(parts.values()) and len(set(parts.values())) > 1
+                ports.update({f: f'{name}_{parts[f]}' if split else name for f in faces})
+        if not sides:
+            ports = {f: f.name for f in outer if is_port_name(f.name)}
+
+        names = {f: ports.get(f) or ('default' if not f.name or is_port_name(f.name) else f.name)
+                 for f in outer}
+        walls = list(dict.fromkeys(n for f, n in names.items() if f not in ports))
+        bc = self.bc or region_pattern(sorted(walls))
+        if 'default' in walls and not re.fullmatch(bc, 'default'):
+            bc = f'{bc}|default'
+        if (bc == (self.bc or '')
+                and all((f.name or 'default') == n and f.name != '' for f, n in names.items())):
+            pr.info("the ports and walls are defined like this already")
+            return self
+
+        gone = sorted({f.name for f in outer if is_port_name(f.name)} - set(names.values()))
+        for face, name in names.items():
+            if face in ports:
+                face.col = (1, 0, 0)
+            elif is_port_name(face.name):
+                face.col = (0.7, 0.7, 0.8)
+            face.name = name
+        self.bc = bc
+        self._bc_explicitly_set = True
+        self.mesh = None                 # it carries the old names
+        self._ports = None
+        self._boundaries = None
+        still_open = [n for n in walls if not re.fullmatch(bc, n)]
+        live.line('Ports', '', ', '.join(dict.fromkeys(ports.values())) or 'none',
+                  f"no longer ports: {', '.join(gone)}" if gone else '',
+                  f"not conducting: {', '.join(still_open)}" if still_open else '')
+        self._record('define_ports', sides=sides)
         return self
 
     def get_boundary_normal(self, boundary_label: str) -> Optional[np.ndarray]:
@@ -619,7 +738,36 @@ class BaseGeometry(ABC, TaggableMixin):
             path = path.with_suffix(ext)
         path.parent.mkdir(parents=True, exist_ok=True)
         writer(path)
-        print(f"Saved to: {path}")
+        live.line(f"{format.upper()} file", str(path))
+
+    def _write_step(self, path: Path) -> bool:
+        """Write the shape as STEP for other tools. A failure is a warning: the
+        project rebuilds the geometry from its history, not from this file."""
+        if self.geo is None:
+            return False
+        try:
+            self.geo.WriteStep(str(path))
+        except Exception as exc:
+            pr.warning("Could not write the STEP file", context=str(path), exc=exc,
+                       note="The project itself is saved: only this file is missing.")
+            return False
+        return True
+
+    def _save_step_and_history(self, project_path) -> None:
+        """Save the shape as STEP, with the history that rebuilds it."""
+        geo_dir = Path(project_path) / 'geometry'
+        geo_dir.mkdir(parents=True, exist_ok=True)
+        self._write_step(geo_dir / 'cavsim3d.geometry.step')
+        meta = {
+            'type': type(self).__name__,
+            'module': type(self).__module__,
+            'source_link': None,
+            'source_filename': 'cavsim3d.geometry.step',
+            'source_hash': None,
+            'history': self._history,
+        }
+        with open(geo_dir / 'history.json', 'w') as f:
+            json.dump(meta, f, indent=2, default=json_default)
 
     def print_info(self) -> None:
         """Print detailed geometry information. Automatically builds if needed."""
@@ -629,34 +777,41 @@ class BaseGeometry(ABC, TaggableMixin):
             except Exception:
                 pass
 
-        class_name = self.__class__.__name__
-        
-        print("\n" + "=" * 70)
-        print(f"{class_name} Geometry Information")
-        print("=" * 70)
-        
-        print(f"Geometry type:          {class_name}")
-        print(f"Compute method:         {self.compute_method}")
-        print(f"Supports analytical:    {self.supports_analytical}")
-        print(f"Boundary condition:     {self.bc}")
-        
-        print("\nComponent Tag:")
-        print(f"  Full:                 {self.tag}")
-        print(f"  Geometry hash:        {self.tag.geometry_hash[:16]}...")
-        if self.custom_tag:
-            print(f"  Custom tag:           {self.custom_tag}")
-        
-        has_cached = self.has_cached_solution()
-        print(f"\nCache status:           {'CACHED' if has_cached else 'NOT CACHED'}")
-        
-        has_mesh = self.mesh is not None
-        print(f"\nMesh generated:         {has_mesh}")
-        if has_mesh:
-            print(f"  Vertices:             {self.mesh.nv:,}")
-            print(f"  Elements:             {self.mesh.ne:,}")
-            print(f"  Ports:                {self.ports}")
-        
-        print("=" * 70)
+        pr.show(self._view_message())
+
+    #: What can be typed on a geometry, for its view.
+    _MEMBERS = {'look at': ('show()', "show('mesh')"),
+                'next': ('set_materials()', 'generate_mesh()')}
+
+    def _view_items(self) -> List[pr.Item]:
+        """The rows of the view that describe the shape."""
+        items = []
+        if self.geo is not None:
+            try:
+                lo, hi = self.geo.bounding_box
+                items.append(pr.Item('size', aside=' × '.join(
+                    f"{(hi[i] - lo[i]) * 1e3:.4g}" for i in range(3)) + ' mm'))
+                names = sorted({s.name for s in self.geo.solids if s.name})
+                items.append(pr.Item('solids', aside=f"{len(list(self.geo.solids))}"
+                                     + (f": {', '.join(names[:8])}" if names else '')
+                                     + (', ...' if len(names) > 8 else '')))
+            except Exception:
+                pass
+        return items
+
+    def _view_message(self) -> pr.Message:
+        items = [pr.Item('state', aside='not built yet')] if self.geo is None \
+            else self._view_items()
+        if self.mesh is not None:
+            items += [pr.Item('ports', aside=', '.join(map(str, self.ports)) or 'none'),
+                      pr.Item('mesh', aside=f"{self.mesh.ne:,} elements · curve order "
+                              f"{getattr(self, 'curve_order', 1)}")]
+        else:
+            items.append(pr.Item('mesh', aside='none yet'))
+        items.append(pr.Item(''))
+        items += [pr.Item(label, note='  '.join(f'`{n}`' for n in names))
+                  for label, names in self._MEMBERS.items()]
+        return pr.Message(None, type(self).__name__, (), items)
 
     # === History system ===
 
@@ -720,7 +875,7 @@ class BaseGeometry(ABC, TaggableMixin):
         }
 
         with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+            json.dump(meta, f, indent=2, default=json_default)
 
     @classmethod
     def load_geometry(cls, project_path: Path, check_source: bool = True) -> 'BaseGeometry':
@@ -867,36 +1022,32 @@ class BaseGeometry(ABC, TaggableMixin):
         source_path = Path(self._source_link)
 
         if not source_path.exists():
-            print(f"\nLinked source geometry not found: {source_path}")
-            print("  The original CAD file has been moved or deleted.")
-            print("  The project's saved local copy will be used.\n")
-            print("  Options:")
-            print("    [1] Break link (stop checking in the future)")
-            print("    [2] Keep link (ask again next time)")
-            choice = ask_choice("  Choice", ("1", "2"), default="2")
+            pr.warning("The CAD file this project was made from is gone", context=str(source_path),
+                       note="It was moved or deleted. The project's own copy is used.")
+            choice = ask_choice("[1] stop checking for it  [2] check again next time\nChoice",
+                                ("1", "2"), default="2")
             if choice == '1':
                 self._break_source_link(history_file)
-                print("  Link broken. Using local copy only.")
-            else:
-                print("  Link preserved. Will check again next time.")
             return False
 
         # Source exists — check for changes
         try:
             current_hash = self._file_hash(source_path)
         except Exception as e:
-            warnings.warn(f"Could not verify source geometry hash: {e}")
+            pr.warning("Could not read the CAD file this project was made from",
+                       context=str(source_path), exc=e,
+                       note="Whether it changed is unknown. The project's own copy is used.")
             return False
         if self._source_hash is None or current_hash == self._source_hash:
             return False
 
-        pr.echo(f"\n⚠ Linked source geometry has been modified: {source_path}")
-        print("  The original CAD file has changed since the project was saved.")
-        print("  Options:")
-        pr.echo("    [1] Update (replace local copy with new file — invalidates results)")
-        print("    [2] Keep local (ignore changes, use saved copy)")
-        print("    [3] Break link (stop checking in the future)")
-        choice = ask_choice("  Choice", ("1", "2", "3"), default="2")
+        pr.warning("The CAD file this project was made from has changed",
+                   context=str(source_path),
+                   note="The project keeps its own copy, as it was, unless you choose to update.")
+        choice = ask_choice("[1] update: take the new file, deleting the mesh and results\n"
+                            "[2] keep the project's copy  "
+                            "[3] keep it and stop checking\nChoice",
+                            ("1", "2", "3"), default="2")
         if choice == '1':
             # Copy new source into project
             source_filename = f'source_model{source_path.suffix}'
@@ -906,13 +1057,10 @@ class BaseGeometry(ABC, TaggableMixin):
             self._update_link_in_history(geo_dir)
             # The mesh and results belong to the old geometry
             self._delete_project_results(project_path)
-            print("  Updated to new geometry. Mesh and results invalidated.")
+            live.line('CAD file', source_path.name, 'updated', 'mesh and results deleted')
             return True
         if choice == '3':
             self._break_source_link(history_file)
-            print("  Link broken. Using local copy only.")
-        else:
-            print("  Keeping local copy. Original changes ignored.")
         return False
 
     def _break_source_link(self, history_file: Path) -> None:
@@ -925,7 +1073,7 @@ class BaseGeometry(ABC, TaggableMixin):
             meta['link_broken'] = True
             meta['source_link'] = None
             with open(history_file, 'w') as f:
-                json.dump(meta, f, indent=2, default=str)
+                json.dump(meta, f, indent=2, default=json_default)
 
 
     def _update_link_in_history(self, geo_dir: Path) -> None:
@@ -937,7 +1085,7 @@ class BaseGeometry(ABC, TaggableMixin):
             meta['source_link'] = str(self._source_link) if self._source_link else None
             meta['source_hash'] = self._source_hash
             with open(history_file, 'w') as f:
-                json.dump(meta, f, indent=2, default=str)
+                json.dump(meta, f, indent=2, default=json_default)
 
     @staticmethod
     def _delete_project_results(project_path: Path) -> None:

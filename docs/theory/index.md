@@ -11,8 +11,9 @@ resonances. The time convention is $e^{j\omega t}$ throughout.
    the system matrices $\mathbf{K}$, $\mathbf{M}$, $\mathbf{C}$ and $\mathbf{D}$.
 3. [Port modes](ports.md): the 2D eigenproblems of TE, TM, TEM and quasi-TEM modes, and the
    port excitation $\mathbf{B}$.
-4. [Z-parameters](z_parameters.md): modal voltages and currents, and
-   $\mathbf{Z} = j\,\mathbf{B}^T\mathbf{X}$.
+4. [Z-parameters](z_parameters.md): modal voltages and currents,
+   $\mathbf{Z} = j\,\mathbf{B}^T\mathbf{X}$, and the port conditions that give $\mathbf{Y}$ or
+   $\mathbf{S}$ directly instead.
 5. [Reference impedances and S-parameters](s_parameters.md): wave and line impedances, and
    the conversion from Z to S.
 6. [Model order reduction](reduction.md): snapshots, proper orthogonal decomposition and the
@@ -20,8 +21,13 @@ resonances. The time convention is $e^{j\omega t}$ throughout.
 7. [Concatenation](concatenation.md): joining reduced models through their port modes.
 8. [Resonant modes](resonances.md): the eigenvalue problems, and the loaded and external Q.
 9. [Beam excitation](beam.md): the beam as a source, its own field, the scattered-field
-   formulation, and the generalised scattering matrix with the beam.
-10. [Model order reduction with the beam](beam_reduction.md): the wall lift in the reduced
+   formulation, and the beam column with its beam impedance.
+10. [Generalised matrices](generalised_matrices.md): the beam as one more port, and the
+    impedance matrix $\tilde{\mathbf{Z}}$ with the admittance and scattering matrices as
+    alternatives, each derived from the weak form; joining segments.
+11. [Conversions between the generalised matrices](beam_conversions.md): $\tilde{\mathbf{Z}}$,
+    $\tilde{\mathbf{Y}}$, $\tilde{\mathbf{S}}$ and the CSC-BEAM matrix from one another.
+12. [Model order reduction with the beam](beam_reduction.md): the wall lift in the reduced
     model, and the beam's load and outputs in affine form.
 
 ## Summary of the Solve Pipeline

@@ -51,10 +51,6 @@ class CoaxialLine(BaseGeometry):
         self.geo.mat("vacuum")
         self.bc = "default"
 
-    @property
-    def supports_analytical(self):
-        return False
-
 
 def main():
     z0_exact = ETA0 / (2 * np.pi) * np.log(B_OUT / A_IN)

@@ -19,7 +19,8 @@ cross-sections they are known in closed form; for any other cross-section they c
 2D eigenvalue problem on the face (`mode_source="numeric"`). A cross-section filled with
 several materials, such as a microstrip's substrate and air, has no pure TEM mode; its
 quasi-TEM modes come from a mixed 2D problem that also gives their propagation constant
-directly.
+directly. The modes of a hollow waveguide that is only partly filled are not available: end
+such a model where the cross-section holds one material.
 
 Modes are ordered by their cutoff frequency (quasi-TEM modes by their propagation
 constant, the fundamental first). Degenerate modes, such as the two polarisations of the

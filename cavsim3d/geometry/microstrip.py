@@ -13,7 +13,7 @@ Default dimensions reproduce the CST ``microstrip_line`` reference model.
 """
 
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import List
 
 from netgen.occ import Rectangle, Glue
 
@@ -161,7 +161,6 @@ class MicrostripLine(BaseGeometry):
         # and reflects power (spurious S11).
         self.bc = 'ground|strip'
         self._bc_explicitly_set = True
-        self.invalidate_tag()
 
     # ------------------------------------------------------------------
     def get_material(self, domain_name: str) -> dict:
@@ -182,16 +181,3 @@ class MicrostripLine(BaseGeometry):
         p_ground = (0.0, self.t, z)          # top of ground plate
         p_strip = (0.0, self.t + self.h, z)  # bottom of strip
         return p_ground, p_strip
-
-    # ------------------------------------------------------------------
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {
-            'class': 'MicrostripLine',
-            'L': float(self.L), 'W': float(self.W), 'w': float(self.w),
-            'h': float(self.h), 't': float(self.t),
-            'air_height': float(self.air_height), 'eps_r': float(self.eps_r),
-            'substrate_name': self.substrate_name, 'bc': self.bc,
-        }
-
-    def _get_mesh_params(self) -> Dict[str, Any]:
-        return {'maxh': self.maxh, 'nv': self.mesh.nv if self.mesh else None}

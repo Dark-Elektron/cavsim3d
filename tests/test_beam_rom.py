@@ -1,11 +1,11 @@
 """
 Model order reduction with the beam (cavsim3d.rom.beam_reduction,
-docs/theory/beam_reduction.md §10).
+docs/theory/beam_reduction.md §12).
 
 Validates:
   - the interpolation of the beam's phase: the wall lift interpolated in
     frequency equals the lift on the mesh, within the a-priori bound
-  - a reduced model with the beam reproduces the full-order S~ between its
+  - a reduced model with the beam reproduces the full-order S~_CSC between its
     snapshots: a cell with the beam off the axis (wall lift), a lossy
     dielectric slab (contrast load, complex system) and a side port the beam
     does not cross
@@ -105,7 +105,7 @@ def _assert_close(rom, fom, s_tol, zb_tol, kh_tol):
 # --------------------------------------------------------------------------- #
 def test_lift_interpolation_within_bound(tmp_path):
     """The wall lift at any frequency of the band, from its values at the
-    Chebyshev points, equals the lift on the mesh (§10.4)."""
+    Chebyshev points, equals the lift on the mesh (§12.4)."""
     p = _project(tmp_path, "lift", CellChain(n=1), CELL_BEAM)
     p.fds.solve(**TRAIN)
     system = p.fds._beam_systems['global']
@@ -304,7 +304,7 @@ def test_imported_reduced_part_joins(tmp_path):
     assert _tree_hash(tmp_path / "cell_full") == before2
 
 
-def test_reduced_part_without_beam_joins_ports_only(tmp_path, capsys):
+def test_reduced_part_without_beam_joins_ports_only(tmp_path):
     """A part whose own project was reduced without a beam: the reduced join has
     the port results only, and says why."""
     src = EMProject(name="cell_plain", base_dir=str(tmp_path), overwrite=True)
@@ -315,8 +315,8 @@ def test_reduced_part_without_beam_joins_ports_only(tmp_path, capsys):
     p.import_project(tmp_path / "cell_plain", name="cell", n=2)
     p.add_beam('beam', **CELL_BEAM)
     p.fds.solve(**TRAIN)
-    concat = p.fds.foms.reduce(tol=1e-8).concatenate()
-    assert "no reduced beam column" in capsys.readouterr().out
+    with pytest.warns(UserWarning, match="beam"):
+        concat = p.fds.foms.reduce(tol=1e-8).concatenate()
     concat.solve(2.6, 3.4, 5)
     assert not concat.has_beam and concat.S_dict is not None
 

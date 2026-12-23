@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+
 # Canonical category order for reporting.
 _CATEGORY_ORDER = ["FOM", "ROM", "CONCAT", "GENERAL"]
 
@@ -139,24 +140,24 @@ class TimingRegistry:
         headers = ("Category", "Stage", "Time [s]", "Samples", "s/sample")
         widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
         line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
-        sep = "-" * len(line)
-        out = [f"{'=' * len(line)}", title, "=" * len(line), line, sep]
+        out = [title, "", "  " + line.rstrip()]
         for r in rows:
-            out.append("  ".join(r[i].ljust(widths[i]) for i in range(len(headers))))
-        out.append(sep)
+            out.append("  " + "  ".join(r[i].ljust(widths[i])
+                                        for i in range(len(headers))).rstrip())
+        out.append("")
 
         # Totals per category.
         for cat in _CATEGORY_ORDER:
             t = self.total(cat)
             if t > 0:
-                out.append(f"{cat} total: {t:.3f} s")
+                out.append(f"  {cat} total: {t:.3f} s")
 
         # Reduction info.
         red = self.reduction_info()
         if red:
             out.append(
-                f"Reduction: {int(red['full_dofs']):,} -> {int(red['reduced_dofs']):,} DOFs "
-                f"({red['compression_pct']:.1f}% compression)"
+                f"  Reduction: {int(red['full_dofs']):,} unknowns reduced to "
+                f"{int(red['reduced_dofs']):,} ({red['compression_pct']:.1f}% fewer)"
             )
 
         # Speed-up: ROM/CONCAT solve per-sample vs FOM solve per-sample.
@@ -164,9 +165,8 @@ class TimingRegistry:
         for cat in ("ROM", "CONCAT"):
             ps = self._per_sample_solve(cat)
             if fom_ps and ps and ps > 0:
-                out.append(f"Speed-up ({cat} vs FOM, per sample): {fom_ps / ps:,.0f}x")
+                out.append(f"  Speed-up ({cat} vs FOM, per sample): {fom_ps / ps:,.0f}x")
 
-        out.append("=" * len(line))
         return "\n".join(out)
 
     def _per_sample_solve(self, category: str) -> Optional[float]:
@@ -177,9 +177,6 @@ class TimingRegistry:
                 if n:
                     return e["seconds"] / n
         return None
-
-    def print_summary(self, title: str = "TIMING SUMMARY") -> None:
-        print(self.summary(title))
 
     # ------------------------------------------------------------- persistence
     def save(self, path: Union[str, Path]) -> None:
@@ -212,9 +209,3 @@ def get_timing_registry() -> TimingRegistry:
     if _registry is None:
         _registry = TimingRegistry()
     return _registry
-
-
-def set_timing_registry(registry: Optional[TimingRegistry]) -> None:
-    """Replace the shared timing registry (use ``None`` to reset)."""
-    global _registry
-    _registry = registry

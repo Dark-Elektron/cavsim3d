@@ -34,6 +34,8 @@ Recipes for specific jobs, for readers who already know the basics from the
 
 ## Results and projects
 
+- [Read and control what the code prints](output.md): messages, progress, more or less
+  detail, warnings.
 - [Compare results with CST Studio Suite](compare_with_cst.md).
 - [Export results](export_results.md): arrays, Touchstone files, resonances, plots.
 - [Reuse and share projects](reuse_and_share.md): import solved projects, reference or

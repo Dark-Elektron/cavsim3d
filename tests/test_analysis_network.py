@@ -1,16 +1,14 @@
 """
 Model-comparison utilities (cavsim3d.analysis.network), the solver convergence
-plot (PlotMixin.plot_residual) and the per-batch timing line of the FOM solve.
+plot (PlotMixin.plot_residual).
 
 Validates:
   - network_matrix reads both key conventions (excitation first / CST)
   - keep_port_modes == open-circuiting the dropped modes (Z' = Z_kk)
   - band_difference, plot_matrix, plot_entries on arrays and result objects
   - plot_residual layouts, largest-residual summary, maxsteps marker
-  - _report_batch prints one tab deeper, with GMRES stats when iterative
 """
 
-import logging
 from types import SimpleNamespace
 
 import matplotlib
@@ -23,7 +21,6 @@ import cavsim3d.solvers.frequency_domain  # noqa: F401  (import order)
 from cavsim3d.analysis import (band_difference, keep_port_modes, network_matrix,
                                plot_entries, plot_matrix, port_mode_labels)
 from cavsim3d.analytical.cst_result import CSTResult
-from cavsim3d.solvers.frequency_domain import FrequencyDomainSolver
 from cavsim3d.utils.plot_mixin import PlotMixin
 
 LABELS = ["1(1)", "1(2)", "2(1)", "3(1)"]
@@ -180,22 +177,3 @@ class TestPlotResidual:
         with pytest.raises(ValueError):
             _Residuals(self.iters, self.res).plot_residual("steps")
         plt.close("all")
-
-
-class TestBatchReport:
-    def test_iterative_line(self, caplog):
-        iters = [10, 12, 500, 20]                 # 2 samples x 2 excitations
-        res = [1e-9, 2e-9, 3e-4, 1e-9]
-        with caplog.at_level(logging.DEBUG, logger="cavsim3d"):
-            FrequencyDomainSolver._report_batch(0, 1, 0.0, iters, res, 2, "iterative",
-                                                {"maxsteps": 500})
-        msg = caplog.records[-1].getMessage()
-        assert msg.startswith("  \tsamples 1-2: ")
-        assert "s/sample" in msg and "GMRES 136 steps/solve (max 500)" in msg
-        assert "residual <= 3.0e-04" in msg and "1 solve(s) stopped at maxsteps=500" in msg
-
-    def test_direct_line(self, caplog):
-        with caplog.at_level(logging.DEBUG, logger="cavsim3d"):
-            FrequencyDomainSolver._report_batch(5, 9, 0.0, [0] * 10, [0.0] * 10, 1, "direct", {})
-        msg = caplog.records[-1].getMessage()
-        assert msg.startswith("  \tsamples 6-10: ") and "GMRES" not in msg

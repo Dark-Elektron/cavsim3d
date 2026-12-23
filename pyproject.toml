@@ -7,7 +7,7 @@ name = "cavsim3d"
 dynamic = ["version"]
 description = "3D finite-element simulation and model order reduction of RF structures, built on NGSolve."
 readme = "README.md"
-requires-python = ">=3.9,<3.14"
+requires-python = ">=3.10,<3.14"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
@@ -25,7 +25,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Physics",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -40,11 +39,11 @@ dependencies = [
     "h5py",
     # caps the BLAS threads for the many small dense solves of reduced models
     "threadpoolctl",
-    "ngsolve==6.2.2506",
-    # ngsolve 6.2.2506 links libmkl_rt.so.2 (Linux) / mkl_rt.2.dll (Windows).
-    # mkl >= 2026 renamed these to .so.3 / mkl_rt.3.dll, so ngsolve's ctypes
-    # preload no longer satisfies its DT_NEEDED -> ImportError on import.
-    # macOS ngsolve wheels do not link MKL at all.
+    "ngsolve==6.2.2608",
+    # The direct solver is PARDISO, which ngsolve 6.2.2608 no longer links: it
+    # loads mkl_rt at run time from this pip package (ngsolve.solvers.mkl_pardiso)
+    # and raises "MKL Pardiso is not available" without it.  Kept below 2026,
+    # the range tested.  macOS uses NGSolve's own solvers instead.
     'mkl<2026; platform_system != "Darwin"',
     "ipython",
     "ipywidgets",
@@ -93,7 +92,7 @@ include = ["cavsim3d*"]
 cavsim3d = ["assets/*.svg"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 extend-exclude = ["archive", "docs", "examples", "notebooks", "scripts", "testbench_runs"]
 

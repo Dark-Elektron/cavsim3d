@@ -2,7 +2,6 @@
 
 import functools
 import inspect
-import json
 from abc import abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -136,7 +135,6 @@ class AxisymmetricGeometry(BaseGeometry):
         self._bc_explicitly_set = True
         self._ports = None
         self._boundaries = None
-        self.invalidate_tag()
 
     def generate_mesh(self, maxh=None, curve_order=None, curvaturesafety=None):
         """Mesh the solid. Arguments left out keep their previous values.
@@ -197,15 +195,7 @@ class AxisymmetricGeometry(BaseGeometry):
         ax.set_aspect('equal')
         return ax
 
-    # -- tagging / persistence ---------------------------------------------
-
-    def _get_geometry_params(self) -> Dict[str, Any]:
-        return {'class': type(self).__name__,
-                **{k: v for k, v in self._init_params.items() if k != 'maxh'},
-                'bc': self.bc}
-
-    def _get_mesh_params(self) -> Dict[str, Any]:
-        return {**self._mesh_params, 'nv': self.mesh.nv if self.mesh else None}
+    # -- persistence -------------------------------------------------------
 
     @classmethod
     def _rebuild_from_history(cls, history: List[dict], project_path: Path,
@@ -233,20 +223,4 @@ class AxisymmetricGeometry(BaseGeometry):
 
     def save_geometry(self, project_path) -> None:
         """Save the solid as STEP plus the history that rebuilds it."""
-        geo_dir = Path(project_path) / 'geometry'
-        geo_dir.mkdir(parents=True, exist_ok=True)
-        if self.geo is not None:
-            try:
-                self.geo.WriteStep(str(geo_dir / 'cavsim3d.geometry.step'))
-            except Exception:
-                pass
-        meta = {
-            'type': type(self).__name__,
-            'module': type(self).__module__,
-            'source_link': None,
-            'source_filename': 'cavsim3d.geometry.step',
-            'source_hash': None,
-            'history': self._history,
-        }
-        with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+        self._save_step_and_history(project_path)

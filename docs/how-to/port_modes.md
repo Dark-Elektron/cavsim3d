@@ -14,9 +14,13 @@ proj.fds.print_port_map()
 ```
 
 ```text
- idx  port      geometry    dims [mm]                 carries       role
-   0  port1     rectangular area=5000.0 mm^2          TE/TM         external
-   1  port2     rectangular area=5000.0 mm^2          TE/TM         external
+Ports  my_project
+  port1  rectangular   area=5000.0 mm² · carries TE/TM modes · external
+  port2  rectangular   area=5000.0 mm² · carries TE/TM modes · external
+
+  nportmodes=1  the same for every port
+  nportmodes=[1, 1]  one entry per port, in this order
+  nportmodes={'port1': 1, 'port2': 1, 'default': 1}  by name
 ```
 
 The order of the rows is the order of the ports in the S-matrix and in list-valued

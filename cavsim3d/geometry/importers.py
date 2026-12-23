@@ -3,7 +3,6 @@
 import os
 import re
 import tempfile
-import warnings
 from typing import Any, List, Optional, Tuple, Callable, Dict, Literal
 import numpy as np
 
@@ -20,7 +19,8 @@ from OCC.Core.TopoDS import TopoDS_Compound, TopoDS_Shape, topods
 from OCC.Core.BRep import BRep_Builder
 from OCC.Core.BRepTools import breptools
 from OCC.Core.TopExp import TopExp_Explorer
-from OCC.Core.TopAbs import TopAbs_SOLID, TopAbs_FACE, TopAbs_IN, TopAbs_ON
+from OCC.Core.TopAbs import TopAbs_SOLID, TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_OUT
+from OCC.Core.BRepClass import BRepClass_FaceClassifier
 from OCC.Core.BRepClass3d import BRepClass3d_SolidClassifier
 from OCC.Core.Bnd import Bnd_Box
 from OCC.Core.BRepBndLib import brepbndlib
@@ -59,12 +59,15 @@ def _check_occt_pairing() -> None:
 _check_occt_pairing()
 
 # Netgen/NGSolve imports — must come after OCC imports
-from netgen.occ import OCCGeometry, Glue, X, Y, Z
+from netgen.occ import OCCGeometry, Glue
 from netgen.webgui import Draw as NetgenDraw
 
 from .base import (BaseGeometry, MATERIAL_DEFAULTS, _display_webgui_fallback,
                    validate_material_properties)
 import cavsim3d.utils.printing as pr
+import cavsim3d.utils.progress as live
+from cavsim3d.utils.views import table
+from cavsim3d.utils.io_utils import json_default
 from cavsim3d.utils.names import is_port_name
 
 
@@ -187,6 +190,18 @@ def get_face_properties(face: TopoDS_Shape) -> dict:
     }
 
 
+def get_plane_faces(shape: TopoDS_Shape) -> List[TopoDS_Shape]:
+    """The plane faces of an OCC shape."""
+    explorer = TopExp_Explorer(shape, TopAbs_FACE)
+    faces = []
+    while explorer.More():
+        fp = get_face_properties(topods.Face(explorer.Current()))
+        if fp["is_planar"]:
+            faces.append(fp["face"])
+        explorer.Next()
+    return faces
+
+
 def get_port_shape_properties(port_shape: TopoDS_Shape) -> Optional[dict]:
     """Get the largest planar face from a port shell shape."""
     explorer = TopExp_Explorer(port_shape, TopAbs_FACE)
@@ -198,6 +213,37 @@ def get_port_shape_properties(port_shape: TopoDS_Shape) -> Optional[dict]:
     if planar:
         return max(planar, key=lambda x: x["area"])
     return max(faces, key=lambda x: x["area"]) if faces else None
+
+
+def _lies_in(face, openings: List[TopoDS_Shape], tol: float) -> bool:
+    """Whether a netgen face lies inside one of the plane OCC faces *openings*.
+
+    Points along its edges decide: all lie in the opening and some of them away from
+    its rim.  A face that fills a hole of the opening touches only the rim.
+    """
+    center = gp_Pnt(*face.center)
+    openings = [o for o in openings
+                if BRepAdaptor_Surface(topods.Face(o)).Plane().Distance(center) <= tol]
+    if not openings:
+        return False
+    points = []
+    for edge in face.edges:
+        if edge.mass <= tol:
+            continue           # an edge without length has no curve: Value() crashes
+        lo, hi = edge.parameter_interval
+        points += [gp_Pnt(*edge.Value(lo + q * (hi - lo))) for q in (0.1, 0.35, 0.6, 0.85)]
+    for opening in openings:
+        plane = BRepAdaptor_Surface(topods.Face(opening)).Plane()
+        if any(plane.Distance(p) > tol for p in points):
+            continue
+        states = set()
+        for p in points:
+            classifier = BRepClass_FaceClassifier()
+            classifier.Perform(topods.Face(opening), p, tol)
+            states.add(classifier.State())
+        if TopAbs_OUT not in states and TopAbs_IN in states:
+            return True
+    return False
 
 
 def faces_coincide(
@@ -642,19 +688,17 @@ class OCCImporter(BaseGeometry):
             n_solids = len(solids)
 
             if n_labels > 0 and n_labels != n_solids:
-                warnings.warn(
-                    f"STEP label count ({n_labels}) does not match solid count "
-                    f"({n_solids}). Labels may be misaligned — ghost geometry "
-                    f"filtering may have removed solids. Falling back to auto-naming."
-                )
+                pr.warning(f"The STEP file names {n_labels} solids but holds {n_solids}: "
+                           "the names are not used",
+                           context=os.path.basename(self.filepath),
+                           note="They could belong to other solids. The solids are numbered "
+                                "instead.")
                 self._solid_labels = []
 
             # Print labels (short names)
             if self._solid_labels:
-                print("\nSTEP solids found:")
-                for name in self._solid_labels:
-                    print(f"  - {_simplify_label(name)}")
-                print()
+                pr.info("solids in the STEP file: "
+                        + ", ".join(_simplify_label(n) for n in self._solid_labels))
 
             # Store original solid info for split mapping
             # Keep OCC solid references + volumes for point-in-solid
@@ -707,10 +751,10 @@ class OCCImporter(BaseGeometry):
                             scaled.append((app.Shape(), pname))
                         self._port_shapes = scaled
 
-                    print(f"Ports found: {len(self._port_shapes)}")
-                    print()
+                    pr.info(f"{pr.plural(len(self._port_shapes), 'port')} in the STEP file")
                 except Exception as e:
-                    warnings.warn(f"Could not extract port shapes: {e}")
+                    pr.warning("Could not read the ports of the STEP file",
+                               context=os.path.basename(self.filepath), exc=e)
                     self._port_shapes = []
 
     def add_splitting_plane(
@@ -995,14 +1039,16 @@ class OCCImporter(BaseGeometry):
 
         self._occ_shape = result
         self._is_split = True
-        print('Done splitting')
         # Record in history
         self._record('split')
 
         # Auto-rebuild: build() will name solids, ports, and walls
-        self.build(port_axis=port_axis)
-
-        print('Done rebuilding')
+        with live.quiet():
+            self.build(port_axis=port_axis)
+        live.line('Split', os.path.basename(str(self.filepath)),
+                  f"{pr.plural(len(self._planes), 'plane')}", f"{self.n_solids} solids",
+                  f"ports at the cuts: {', '.join(self._internal_ports)}"
+                  if self._internal_ports else '')
         return self
 
 
@@ -1219,16 +1265,14 @@ class OCCImporter(BaseGeometry):
                     rnd.DisplayShape(
                         solid,
                         render_edges=show_edges,
-                        # color=colors[i],
                         **kwargs
                     )
-                print(f"Displayed {n_solids} solids with distinct colors")
+                pr.info(f"{n_solids} solids shown")
             else:
                 # Single solid
                 rnd.DisplayShape(
                     self._occ_shape,
                     render_edges=show_edges,
-                    # color=color,
                     **kwargs
                 )
         else:
@@ -1236,7 +1280,6 @@ class OCCImporter(BaseGeometry):
             rnd.DisplayShape(
                 self._occ_shape,
                 render_edges=show_edges,
-                # color=color,
                 **kwargs
             )
 
@@ -1246,10 +1289,8 @@ class OCCImporter(BaseGeometry):
                 rnd.DisplayShape(
                     plane.Shape(),
                     render_edges=True,
-                    # color=p_color,
-                    # transparency=False
                 )
-            print(f"Displayed {len(self._planes)} splitting plane(s)")
+            pr.info(f"{pr.plural(len(self._planes), 'splitting plane')} shown")
 
         # Display coordinate axes
         if show_axes:
@@ -1263,48 +1304,12 @@ class OCCImporter(BaseGeometry):
                 rnd.DisplayShape(
                     axis_shape,
                     render_edges=False,
-                    # color=self.AXIS_COLORS[axis_name]
                 )
 
         # Show the renderer
         rnd.Display()
         self._fix_renderer_grid_euler(rnd)
 
-        # return rnd
-
-    def show_planes_only(self, **kwargs):
-        """
-        Display only the splitting planes.
-
-        Parameters
-        ----------
-        **kwargs
-            Arguments passed to JupyterRenderer
-
-        Returns
-        -------
-        renderer
-            JupyterRenderer instance
-        """
-        if not self._planes:
-            raise ValueError("No splitting planes added.")
-
-        rnd = _jupyter_renderer()
-
-        for i, plane in enumerate(self._planes):
-            rnd.DisplayShape(
-                plane.Shape(),
-                render_edges=True,
-                # color=colors[i],
-                # transparency=0.3
-            )
-            # Print plane info
-            c1, c2 = self._plane_corners[i]
-            print(f"Plane {i+1}: z={c1[2]:.4f}")
-
-        rnd.Display()
-        self._fix_renderer_grid_euler(rnd)
-        return rnd
 
     def show_split_preview(self, **kwargs):
         """
@@ -1358,41 +1363,6 @@ class OCCImporter(BaseGeometry):
             )
 
         _display_webgui_fallback(scene)
-
-    def show_colored_solids(self, maxh: Optional[float] = None, **kwargs):
-        """
-        Build geometry with colored solids and display.
-
-        Useful for visualizing split geometry in NGSolve.
-
-        Parameters
-        ----------
-        maxh : float, optional
-            Mesh size for visualization
-        **kwargs
-            Arguments passed to Draw
-        """
-        if self._occ_shape is None:
-            raise RuntimeError("No OCC shape loaded.")
-
-        # Transfer from PythonOCC to netgen.occ via BREP
-        occ_geo = self._pyocc_to_netgen(self._occ_shape)
-
-        if hasattr(occ_geo, 'solids') and len(occ_geo.solids) > 1:
-            geo = Glue([solid for solid in occ_geo.solids])
-            n_solids = len(geo.solids)
-
-            colors = generate_distinct_colors(n_solids)
-            for i, solid in enumerate(geo.solids):
-                solid.mat(f"cell_{i+1}")
-                # Convert to 0-1 range for netgen
-                solid.faces.col = colors[i]
-
-            print(f"Colored {n_solids} solids")
-        else:
-            geo = occ_geo.shape
-
-        NetgenDraw(geo, **kwargs)
 
     # ==================== GEOMETRY INFO ====================
 
@@ -1461,31 +1431,17 @@ class OCCImporter(BaseGeometry):
 
     def print_info(self) -> None:
         """Print geometry information."""
-        info = self.get_info()
+        pr.show(self._view_message())
 
-        print("\n" + "=" * 60)
-        print("STEP Geometry Information")
-        print("=" * 60)
-        print(f"File: {info['filepath']}")
-        print(f"Unit: {info['unit']}")
-        print(f"Number of solids: {info['n_solids']}")
-        print(f"Is split: {info['is_split']}")
-        print(f"Number of splitting planes: {info['n_planes']}")
-        if info['plane_positions']:
-            print(f"Plane positions (z): {info['plane_positions']}")
-        print("\nBounding Box:")
-        print(f"  Min: ({info['bounding_box']['min'][0]:.4f}, "
-              f"{info['bounding_box']['min'][1]:.4f}, "
-              f"{info['bounding_box']['min'][2]:.4f})")
-        print(f"  Max: ({info['bounding_box']['max'][0]:.4f}, "
-              f"{info['bounding_box']['max'][1]:.4f}, "
-              f"{info['bounding_box']['max'][2]:.4f})")
-        print(f"  Size: ({info['bounding_box']['size'][0]:.4f}, "
-              f"{info['bounding_box']['size'][1]:.4f}, "
-              f"{info['bounding_box']['size'][2]:.4f})")
-        print(f"\nNGSolve geometry built: {info['is_built']}")
-        print(f"Mesh generated: {info['has_mesh']}")
-        print("=" * 60)
+    def _view_items(self) -> List[pr.Item]:
+        info = self.get_info()
+        items = [pr.Item('file', aside=f"{info['filepath']} (in {info['unit']})")]
+        if self.geo is not None:
+            items += super()._view_items()
+        if info['n_planes']:
+            items.append(pr.Item('cuts', aside=pr.plural(info['n_planes'], 'splitting plane')
+                                 + ('' if info['is_split'] else ', not split yet')))
+        return items
 
     # ==================== EXISTING METHODS ====================
 
@@ -1652,7 +1608,6 @@ class OCCImporter(BaseGeometry):
                         if any(self._is_solid_pec(s) for s in sharing):
                             face.name = 'default'
                         else:
-                            # print('it is heresdfsdf', face.name)
                             if face.name:
                                 if 'port' not in face.name:
                                     face.name = 'interface'
@@ -1819,7 +1774,7 @@ class OCCImporter(BaseGeometry):
                     mat_name = "cell_1"
                 solid.mat(mat_name)
                 if print_info:
-                    print(f"Solid: '{mat_name}'")
+                    pr.info(f"solid: {mat_name}")
                 return
 
             # Sort solids by centroid
@@ -1850,9 +1805,8 @@ class OCCImporter(BaseGeometry):
 
             if print_info:
                 unique_names = sorted(set(mat_names))
-                print(f"Named {n_solids} solids ({len(unique_names)} unique materials):")
-                for i, name in enumerate(mat_names):
-                    print(f"  solid {i}: '{name}'")
+                pr.info(f"{n_solids} solids, {pr.plural(len(unique_names), 'material')}: "
+                        f"{', '.join(unique_names)}")
 
         except AttributeError:
             if has_parent_info:
@@ -1863,7 +1817,7 @@ class OCCImporter(BaseGeometry):
                 mat_name = "cell_1"
             self.geo.mat(mat_name)
             if print_info:
-                print(f"Solid: '{mat_name}'")
+                pr.info(f"solid: {mat_name}")
 
     # ==================== PORT DETECTION ====================
 
@@ -1910,7 +1864,8 @@ class OCCImporter(BaseGeometry):
         for port_shape, raw_port_name in self._port_shapes:
             port_fp = get_port_shape_properties(port_shape)
             if port_fp is None or not port_fp["is_planar"]:
-                warnings.warn(f"Port '{raw_port_name}': not planar or has no faces — skipped")
+                pr.warning(f"Port '{raw_port_name}' of the STEP file is not a plane face: "
+                           "it is left out")
                 continue
 
             # Find best matching geometry face
@@ -1933,7 +1888,7 @@ class OCCImporter(BaseGeometry):
                         best_match = gf
 
             if best_match is None:
-                warnings.warn(f"Port '{raw_port_name}': no matching geometry face found")
+                pr.debug(f"port '{raw_port_name}': no face of the geometry matches")
                 continue
 
             used_face_indices.add(best_match["index"])
@@ -1952,6 +1907,7 @@ class OCCImporter(BaseGeometry):
                 "center": (mc.X(), mc.Y(), mc.Z()),
                 "normal": (n.X(), n.Y(), n.Z()),
                 "area": best_match["area"],
+                "opening": get_plane_faces(port_shape),
             })
 
         # Now apply port names to netgen geometry
@@ -1964,39 +1920,39 @@ class OCCImporter(BaseGeometry):
         # Print summary
         n_matched = len(self._matched_ports)
         n_total = len(self._port_shapes)
-        print(f"Ports matched: {n_matched}/{n_total}")
-        for p in self._matched_ports:
-            cx, cy, cz = p["center"]
-            nx, ny, nz = p["normal"]
-            print(f"  {p['name']:20s} center=({cx:.5f}, {cy:.5f}, {cz:.5f})  "
-                  f"normal=({nx:.4f}, {ny:.4f}, {nz:.4f})")
+        pr.info(f"{n_matched} of {pr.plural(n_total, 'port')} found on the surface: "
+                + ", ".join(p['name'] for p in self._matched_ports))
 
         if unmatched:
-            pr.echo(f"\nUnmatched ports ({len(unmatched)}) — these are internal ports "
-                  f"that require splitting:")
+            rows = []
             for port_shape, raw_name in unmatched:
                 fp = get_port_shape_properties(port_shape)
+                clean = raw_name.split('|', 1)[1] if '|' in raw_name else raw_name
                 if fp and fp["is_planar"]:
-                    c = fp["center"]
-                    n = fp["normal"]
+                    c, n = fp["center"], fp["normal"]
                     # Determine axis from normal
                     nx, ny, nz = abs(n.X()), abs(n.Y()), abs(n.Z())
                     if nz > nx and nz > ny:
-                        axis_hint = f"add_splitting_plane_at_z({c.Z():.6f})"
+                        cut = f"add_splitting_plane_at_z({c.Z():.6f})"
                     elif nx > ny:
-                        axis_hint = f"add_splitting_plane_at_x({c.X():.6f})"
+                        cut = f"add_splitting_plane_at_x({c.X():.6f})"
                     else:
-                        axis_hint = f"add_splitting_plane_at_y({c.Y():.6f})"
-                    clean = raw_name.split('|', 1)[1] if '|' in raw_name else raw_name
-                    print(f"  {clean:20s} -> geo.{axis_hint}")
+                        cut = f"add_splitting_plane_at_y({c.Y():.6f})"
+                    rows.append(pr.Item(clean, aside=f"geo.{cut}"))
                 else:
-                    print(f"  {raw_name}: not planar")
+                    rows.append(pr.Item(clean, aside="not a plane face"))
+            pr.warning(f"{pr.plural(len(unmatched), 'port')} of the STEP file not found on the "
+                       "surface of the model", context=os.path.basename(str(self.filepath)),
+                       items=rows, note="A port inside the model needs a cut there, then "
+                                        "geo.split().")
 
     def _apply_matched_ports_to_netgen(self) -> None:
         """Apply matched port names to netgen geometry faces.
 
         For each matched port, find the netgen face whose centroid and
-        normal match the OCC-level match, and rename it.
+        normal match the OCC-level match, and rename it.  Where several solids
+        meet the opening of the port, each has a face of its own there: all of
+        them are the port.
         """
         if not self._matched_ports or self.geo is None:
             return
@@ -2022,6 +1978,11 @@ class OCCImporter(BaseGeometry):
                 except Exception:
                     continue
 
+        solids_at = {}
+        for nf in netgen_faces:
+            solids_at[nf["face"]] = solids_at.get(nf["face"], 0) + 1
+
+        found = []
         for port in self._matched_ports:
             pc = port["center"]
             best_face = None
@@ -2045,8 +2006,18 @@ class OCCImporter(BaseGeometry):
                     best_is_pec = is_pec
 
             if best_face is not None:
-                best_face.name = port["name"]
-                best_face.col = (1, 0, 0)
+                found.append((port, best_face))
+
+        taken = {face for _, face in found}
+        for port, best_face in found:
+            tol = 1e-4 * np.sqrt(port["area"])
+            rest = [face for face, n in solids_at.items()
+                    if face not in taken and n == solids_at[best_face]
+                    and _lies_in(face, port["opening"], tol)]
+            taken.update(rest)
+            for face in (best_face, *rest):
+                face.name = port["name"]
+                face.col = (1, 0, 0)
 
     def _clear_port_names(self, keep=()) -> List[str]:
         """Rename every port face not in *keep* back to a wall or interface.
@@ -2149,8 +2120,8 @@ class OCCImporter(BaseGeometry):
 
         if self._is_split:
             self._internal_ports = internal
-        print(f"Ports by position along {axis}: {', '.join(names)}"
-              + (f" (at cuts: {', '.join(internal)})" if internal else ""))
+        pr.info(f"ports by position along {axis}: {', '.join(names)}"
+                + (f" (at cuts: {', '.join(internal)})" if internal else ""))
 
     def _name_split_plane_ports(self, tol: float = 1e-4) -> 'OCCImporter':
         """Rename faces lying on splitting planes to internal port names.
@@ -2226,9 +2197,8 @@ class OCCImporter(BaseGeometry):
                 self._internal_ports.append(port_name)
                 if not named:
                     next_port += 1
-                    print(f"Internal port '{port_name}' created at "
-                          f"{str(normal_axis).upper()}={plane_pos:.6f} "
-                          f"({n_faces} face(s))")
+                    pr.info(f"port at the cut: {port_name}, "
+                            f"{str(normal_axis).upper()} = {plane_pos:.6f}")
 
         # Mesh is now stale relative to the renamed boundaries.
         self.mesh = None
@@ -2308,7 +2278,7 @@ class OCCImporter(BaseGeometry):
             if new_mat not in self._domain_materials[region]:
                 self._domain_materials[region].append(new_mat)
 
-        print(f"Split sub-domains: {list(self._domain_materials.keys())}")
+        pr.info(f"domains: {', '.join(self._domain_materials)}")
         return self
 
     @property
@@ -2342,23 +2312,22 @@ class OCCImporter(BaseGeometry):
 
         planar = [f for f in self._geometry_faces if f["is_planar"]]
 
-        print(f"\nPlanar faces: {len(planar)} / {len(self._geometry_faces)} total\n")
-        print(f"{'ID':<6} {'Center':<42} {'Normal':<35} {'Area':<12}")
-        print("-" * 100)
-
         result = []
         for pf in planar:
             c, n = pf["center"], pf["normal"]
             cx, cy, cz = c.X(), c.Y(), c.Z()
             nx, ny, nz = n.X(), n.Y(), n.Z()
-            print(f"{pf['index']:<6} ({cx:>10.5f}, {cy:>10.5f}, {cz:>10.5f})   "
-                  f"({nx:>7.4f}, {ny:>7.4f}, {nz:>7.4f})   {pf['area']:<12.6f}")
             result.append({
                 "index": pf["index"],
                 "center": (cx, cy, cz),
                 "normal": (nx, ny, nz),
                 "area": pf["area"],
             })
+        table('Plane faces', (f"{len(planar)} of {len(self._geometry_faces)} faces",),
+              ('index', 'center [m]', 'normal', 'area [m\u00b2]'),
+              [(r["index"], "({:.5f}, {:.5f}, {:.5f})".format(*r["center"]),
+                "({:.4f}, {:.4f}, {:.4f})".format(*r["normal"]), f"{r['area']:.6g}")
+               for r in result])
         return result
 
     def assign_ports(
@@ -2403,7 +2372,8 @@ class OCCImporter(BaseGeometry):
         self._matched_ports = []
         for port_name, face_idx in port_face_map.items():
             if face_idx not in face_by_index:
-                warnings.warn(f"Face index {face_idx} not found — skipping port '{port_name}'")
+                pr.warning(f"There is no face {face_idx}: port '{port_name}' is left out",
+                           hint="`geo.list_planar_faces()` lists the faces.")
                 continue
 
             gf = face_by_index[face_idx]
@@ -2416,14 +2386,14 @@ class OCCImporter(BaseGeometry):
                 "center": (c.X(), c.Y(), c.Z()),
                 "normal": (n.X(), n.Y(), n.Z()) if n else (0, 0, 0),
                 "area": gf["area"],
+                "opening": [gf["face"]] if gf["is_planar"] else [],
             })
-            print(f"  {port_name} -> Face #{face_idx} "
-                  f"at ({c.X():.4f}, {c.Y():.4f}, {c.Z():.4f})")
 
         cleared = self._clear_port_names(keep=self._internal_ports)
         cleared = [n for n in cleared if n not in port_face_map]
-        if cleared:
-            print(f"  Cleared {len(cleared)} other port name(s): {cleared}")
+        live.line('Ports', '', *(f"{p['name']} on face {p['face_index']}"
+                                 for p in self._matched_ports),
+                  f"no longer ports: {', '.join(map(str, cleared))}" if cleared else '')
 
         # Apply to netgen
         self._apply_matched_ports_to_netgen()
@@ -2436,6 +2406,15 @@ class OCCImporter(BaseGeometry):
 
         self._record('assign_ports', port_face_map=port_face_map)
         return self
+
+    @pr.chainable
+    def define_ports(self, **sides) -> 'OCCImporter':
+        super().define_ports(**sides)
+        if any(sides.values()):
+            self._matched_ports = []         # those of the file or of assign_ports()
+        return self
+
+    define_ports.__doc__ = BaseGeometry.define_ports.__doc__
 
     # ==================== VISUAL INSPECTION ====================
 
@@ -2464,11 +2443,7 @@ class OCCImporter(BaseGeometry):
         port_indices = {p["face_index"] for p in self._matched_ports}
 
         if backend == 'auto':
-            try:
-                get_ipython  # noqa: F821 — available in Jupyter
-                backend = 'jupyter'
-            except NameError:
-                backend = 'occ'
+            backend = 'jupyter' if pr.in_notebook() else 'occ'
 
         if backend == 'jupyter':
             self._show_planar_faces_jupyter(port_indices, highlight_ports, **kwargs)
@@ -2501,10 +2476,8 @@ class OCCImporter(BaseGeometry):
             from OCC.Display.SimpleGui import init_display
             from OCC.Core.Quantity import Quantity_Color, Quantity_TOC_RGB
         except ImportError:
-            warnings.warn(
-                "OCC.Display.SimpleGui not available. "
-                "Use backend='jupyter' or install pythonocc-core with GUI support."
-            )
+            pr.warning("The pythonocc window is not available here",
+                       hint="Use `backend='jupyter'`, or install pythonocc-core with a GUI.")
             return
 
         display, start_display, _, _ = init_display()
@@ -2540,14 +2513,17 @@ class OCCImporter(BaseGeometry):
             port_prefix: str = 'port'
     ) -> 'OCCImporter':
         """
-        Name faces based on their position along an axis.
+        Make the two ends of the model along an axis its ports.
+
+        The same as ``define_ports(xmin=True, xmax=True)`` for ``axis='X'``: every
+        other external port becomes a wall, and the mesh is dropped if a port changes.
 
         Parameters
         ----------
         axis : str
             Axis to use for ordering ('X', 'Y', or 'Z')
         port_prefix : str
-            Prefix for port names
+            Prefix for port names; it has to start with ``'port'``
 
         Returns
         -------
@@ -2555,47 +2531,12 @@ class OCCImporter(BaseGeometry):
         """
         if self.geo is None:
             raise ValueError("Geometry not built. Call build() first.")
-
-        axis_map = {'X': X, 'Y': Y, 'Z': Z}
-        if axis.upper() not in axis_map:
+        ends = str(axis).lower()
+        if ends not in ('x', 'y', 'z'):
             raise ValueError(f"Invalid axis: {axis}. Use 'X', 'Y', or 'Z'.")
-
-        ax = axis_map[axis.upper()]
-
-        try:
-            self.geo.faces.Min(ax).name = f"{port_prefix}1"
-            self.geo.faces.Min(ax).col = (1, 0, 0)
-            self.geo.faces.Max(ax).name = f"{port_prefix}2"
-            self.geo.faces.Max(ax).col = (1, 0, 0)
-        except Exception as e:
-            print(f"Warning: Could not name faces: {e}")
-
-        return self
-
-    def color_solids(self) -> 'OCCImporter':
-        """
-        Apply distinct colors to each solid in the geometry.
-
-        Returns
-        -------
-        self : OCCImporter
-        """
-        if self.geo is None:
-            raise ValueError("Geometry not built. Call build() first.")
-
-        try:
-            solids = self.geo.solids
-            n_solids = len(solids)
-            colors = generate_distinct_colors(n_solids)
-
-            for i, solid in enumerate(solids):
-                solid.faces.col = colors[i]
-
-            print(f"Applied colors to {n_solids} solids")
-        except AttributeError:
-            print("Single solid geometry - no color variation needed")
-
-        return self
+        first, last = ((True, True) if port_prefix == 'port'
+                       else (f'{port_prefix}1', f'{port_prefix}2'))
+        return self.define_ports(**{f'{ends}min': first, f'{ends}max': last})
 
     # ==================== MATERIAL ASSIGNMENT ====================
 
@@ -2675,25 +2616,25 @@ class OCCImporter(BaseGeometry):
         for info in self._original_solids_info:
             labels_by_name.setdefault(_simplify_label(info['label']), []).append(info['label'])
 
+        unmatched = []
         for key in normalised:
             if solid_names and not any(self._resolve_material_key(key, n)
                                        for n in solid_names):
-                warnings.warn(
-                    f"Material key '{key}' does not match any solid. Solids: "
-                    f"{sorted(solid_names)}; STEP labels: {sorted(self._solid_labels)}. "
-                    f"A key is a solid name, a STEP label, or a '/'- or "
-                    f"'|'-separated segment of one ('*' wildcards allowed)."
-                )
+                unmatched.append(key)
+                pr.warning(f"Material key '{key}' does not match any solid",
+                           items=[pr.Item('solids', aside=', '.join(sorted(solid_names)))]
+                           + ([pr.Item('STEP labels', aside=', '.join(sorted(self._solid_labels)))]
+                              if self._solid_labels else []),
+                           note="A key is a solid name, a STEP label, or a segment of one "
+                                "between '/' or '|'. '*' stands for anything.")
             # STEP solids with the same short name share one mesh material,
             # so a key naming only some of them applies to all of them.
             for name, labels in labels_by_name.items():
                 hit = [lb for lb in labels if self._key_matches(key, self._label_variants(lb))]
                 if hit and len(hit) < len(labels):
-                    warnings.warn(
-                        f"Material key '{key}' selects {hit}, but the STEP solids "
-                        f"{labels} all become the material '{name}' in the mesh, "
-                        f"so the key applies to all of them."
-                    )
+                    pr.warning(f"Material key '{key}' applies to all of {', '.join(labels)}",
+                               note=f"It names only {', '.join(hit)}, but they all become the "
+                                    f"material '{name}' in the mesh.")
 
         self._materials = normalised
 
@@ -2704,14 +2645,11 @@ class OCCImporter(BaseGeometry):
 
         self._record('set_materials', material_config=material_config)
 
-        n_pec = len(pec_labels)
-        n_other = len(normalised) - n_pec
-        parts = []
-        if n_other:
-            parts.append(f"{n_other} dielectric")
-        if n_pec:
-            parts.append(f"{n_pec} PEC")
-        print(f"Material properties assigned: {', '.join(parts)}")
+        filled = [k for k in normalised if k not in pec_labels and k not in unmatched]
+        cut = [k for k in pec_labels if k not in unmatched]
+        if filled or cut:
+            live.line('Materials', '', ', '.join(filled),
+                      f"cut out as PEC: {', '.join(cut)}" if cut else '')
         return self
 
     @staticmethod
@@ -2780,7 +2718,7 @@ class OCCImporter(BaseGeometry):
         try:
             all_solids = list(self.geo.solids)
         except AttributeError:
-            warnings.warn("Cannot subtract PEC solids from single-solid geometry")
+            pr.warning("The PEC solid is not cut out: the geometry is a single solid")
             return
 
         keep = []
@@ -2799,13 +2737,13 @@ class OCCImporter(BaseGeometry):
                 keep.append(solid)
 
         if not removed_names:
-            warnings.warn("No PEC solids matched — geometry unchanged")
+            pr.warning("No solid matches the PEC materials: the geometry is unchanged")
             return
 
         if not keep:
             raise ValueError("All solids are PEC — no computational domain remains")
 
-        print(f"Subtracting {len(removed_names)} PEC solid(s): {removed_names}")
+        pr.info(f"PEC solids cut out: {', '.join(map(str, removed_names))}")
 
         # Record pre-Glue solid identities for post-Glue re-naming.
         # Each kept solid's name and centroid are saved so that fragments
@@ -2898,8 +2836,8 @@ class OCCImporter(BaseGeometry):
                 if best_face is not None:
                     best_face.name = port_name
                     best_face.col = (1, 0, 0)
-                    print(f"  Reassigned {port_name} to nearest non-PEC face "
-                          f"(dist={best_dist*1000:.1f} mm)")
+                    pr.notice(f"{port_name} was on a PEC solid that is cut out: it moves to the "
+                              f"nearest face, {best_dist*1000:.1f} mm away")
 
         # Name all unnamed/default faces as PEC boundary
         bc_name = self.bc or 'default'
@@ -2916,7 +2854,6 @@ class OCCImporter(BaseGeometry):
                         if face_counts.get(face, 1) == 1:
                             face.name = bc_name
                         else:
-                            # print('it is here', face.name)
                             if face.name:
                                 if 'port' not in face.name:
                                     face.name = 'interface'
@@ -3046,162 +2983,6 @@ class OCCImporter(BaseGeometry):
 
     # ==================== PARTS INVENTORY ====================
 
-    def save_parts_inventory(
-            self,
-            save_dir: Optional[str] = None,
-            ncols: int = 4,
-            figsize_per_cell: Tuple[float, float] = (4, 4),
-            deflection: float = 0.1,
-            elev: float = 30,
-            azim: float = 45,
-    ) -> str:
-        """
-        Generate and save a parts inventory image showing each solid with its label.
-
-        Parameters
-        ----------
-        save_dir : str, optional
-            Directory to save the image. Defaults to ``geometry/`` next to the
-            STEP file.
-        ncols : int
-            Number of columns in the grid.
-        figsize_per_cell : tuple
-            (width, height) per subplot cell in inches.
-        deflection : float
-            Mesh deflection for triangulation quality.
-        elev, azim : float
-            3D view angles.
-
-        Returns
-        -------
-        str
-            Path to the saved image file.
-        """
-        try:
-            import matplotlib.pyplot as plt
-            from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-            from OCC.Core.BRepMesh import BRepMesh_IncrementalMesh
-            from OCC.Core.BRep import BRep_Tool
-            from OCC.Core.TopLoc import TopLoc_Location
-        except ImportError as e:
-            warnings.warn(f"Cannot generate parts inventory: {e}")
-            return ""
-
-        if self._occ_shape is None:
-            raise RuntimeError("No OCC shape loaded.")
-
-        solids = get_solids(self._occ_shape)
-        n = len(solids)
-        if n == 0:
-            warnings.warn("No solids found for parts inventory.")
-            return ""
-
-        # Determine labels
-        labels = []
-        for i in range(n):
-            if i < len(self._solid_labels):
-                labels.append(self._solid_labels[i])
-            else:
-                labels.append(f"solid_{i+1}")
-
-        nrows = int(np.ceil(n / ncols))
-        fig = plt.figure(figsize=(figsize_per_cell[0] * ncols,
-                                   figsize_per_cell[1] * nrows))
-
-        colors = generate_distinct_colors(n)
-
-        for idx, solid in enumerate(solids):
-            # Triangulate
-            mesh_inc = BRepMesh_IncrementalMesh(solid, deflection, False, 0.5, True)
-            mesh_inc.Perform()
-
-            vertices = []
-            triangles = []
-            vertex_offset = 0
-
-            explorer = TopExp_Explorer(solid, TopAbs_FACE)
-            while explorer.More():
-                face = explorer.Current()
-                loc = TopLoc_Location()
-                triangulation = BRep_Tool.Triangulation(face, loc)
-
-                if triangulation is not None:
-                    trsf = loc.Transformation()
-                    for i in range(1, triangulation.NbNodes() + 1):
-                        node = triangulation.Node(i)
-                        node.Transform(trsf)
-                        vertices.append([node.X(), node.Y(), node.Z()])
-                    for i in range(1, triangulation.NbTriangles() + 1):
-                        tri = triangulation.Triangle(i)
-                        n1, n2, n3 = tri.Get()
-                        triangles.append([
-                            n1 - 1 + vertex_offset,
-                            n2 - 1 + vertex_offset,
-                            n3 - 1 + vertex_offset
-                        ])
-                    vertex_offset += triangulation.NbNodes()
-
-                explorer.Next()
-
-            ax_plot = fig.add_subplot(nrows, ncols, idx + 1, projection='3d')
-
-            if vertices and triangles:
-                verts = np.array(vertices)
-                tris = np.array(triangles)
-
-                center = (verts.max(axis=0) + verts.min(axis=0)) / 2
-                verts_c = verts - center
-                extent = (verts.max(axis=0) - verts.min(axis=0)).max()
-                if extent > 0:
-                    verts_c = verts_c / extent
-
-                tri_verts = verts_c[tris]
-                poly = Poly3DCollection(tri_verts, alpha=0.85)
-                poly.set_facecolor(colors[idx])
-                poly.set_edgecolor((0.2, 0.2, 0.2, 0.3))
-                poly.set_linewidth(0.1)
-                ax_plot.add_collection3d(poly)
-                ax_plot.set_xlim(-0.6, 0.6)
-                ax_plot.set_ylim(-0.6, 0.6)
-                ax_plot.set_zlim(-0.6, 0.6)
-            else:
-                ax_plot.text2D(0.5, 0.5, "No mesh", ha='center', va='center',
-                              transform=ax_plot.transAxes)
-
-            ax_plot.set_box_aspect([1, 1, 1])
-            ax_plot.set_axis_off()
-            ax_plot.view_init(elev=elev, azim=azim)
-
-            # Title
-            parts = labels[idx].split('/')
-            short_name = parts[-1]
-            path = '/'.join(parts[:-1])
-            if len(path) > 30:
-                path = '...' + path[-27:]
-            ax_plot.set_title(f"[{idx}] {short_name}\n{path}",
-                              fontsize=8, fontweight='bold', pad=2)
-
-        # Hide empty subplots
-        for idx in range(n, nrows * ncols):
-            fig.add_subplot(nrows, ncols, idx + 1).set_visible(False)
-
-        basename = os.path.splitext(os.path.basename(self.filepath))[0]
-        plt.suptitle(f"Parts Inventory: {basename} — {n} solids",
-                     fontsize=14, fontweight='bold', y=1.02)
-        plt.tight_layout()
-
-        # Determine save path
-        if save_dir is None:
-            save_dir = os.path.join(os.path.dirname(self.filepath), 'geometry')
-        os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, f"{basename}_parts_inventory.png")
-
-        plt.savefig(save_path, dpi=150, bbox_inches='tight',
-                    facecolor='white', edgecolor='none')
-        plt.close(fig)
-        print(f"Parts inventory saved to: {save_path}")
-        return save_path
-
     @property
     def n_solids(self) -> int:
         """Number of solids in the geometry."""
@@ -3260,7 +3041,7 @@ class OCCImporter(BaseGeometry):
 
         import json
         with open(geo_dir / 'history.json', 'w') as f:
-            json.dump(meta, f, indent=2, default=str)
+            json.dump(meta, f, indent=2, default=json_default)
 
     @classmethod
     def _rebuild_from_history(cls, history, project_path, source_file=None):
@@ -3342,7 +3123,7 @@ class OCCImporter(BaseGeometry):
                 geo.assign_ports({str(k): int(v) for k, v in
                                   (entry.get('port_face_map') or {}).items()})
 
-            elif op == 'set_local_mesh_refinement' and geo is not None:
+            elif op in ('set_local_mesh_refinement', 'define_ports') and geo is not None:
                 geo._replay_common_op(entry)
                 built = built or geo.geo is not None
 

@@ -1,13 +1,16 @@
 from __future__ import annotations
 import os
-from cavsim3d.core.persistence import ProjectManager
+from cavsim3d.core.persistence import MeshVersionError, ProjectManager
 from pathlib import Path
 from typing import Optional, Union
 import json
+import numpy as np
 from datetime import datetime
 import shutil
 from cavsim3d.utils.io_utils import get_user_confirmation
 import cavsim3d.utils.printing as pr
+import cavsim3d.utils.progress as live
+from cavsim3d.utils.views import sweep_text
 from cavsim3d.geometry.assembly import Assembly
 from cavsim3d.geometry.importers import OCCImporter
 import cavsim3d.geometry.primitives as primitives
@@ -57,7 +60,7 @@ def _looks_like_project(path: Path) -> bool:
         return False
 
 
-class EMProject:
+class EMProject(pr.Viewable):
     """
     Central class for managing electromagnetic simulation projects.
 
@@ -82,6 +85,7 @@ class EMProject:
         that is not a cavsim3d project is never deleted.
     """
     
+    @pr.chainable
     def create_assembly(self, main_axis: Optional[str] = None, force: bool = False) -> 'Assembly':
         """
         Start the project's part list afresh as an empty assembly.
@@ -106,10 +110,9 @@ class EMProject:
         """
         if (self.has_mesh() or self.has_results()) and not force:
             if not get_user_confirmation(
-                "\nWARNING: A new assembly will invalidate the current mesh and simulation results.\n"
-                "Do you want to continue and delete existing results?"
+                "A new assembly deletes the current mesh and results. Continue?"
             ):
-                pr.info("Keeping the existing geometry and results.")
+                pr.info("the geometry and the results are kept")
                 return self.geometry
             self.invalidate_mesh()
         elif force and (self.has_mesh() or self.has_results()):
@@ -148,6 +151,7 @@ class EMProject:
             raise FileExistsError(
                 f"{self.project_path} exists and is a file, not a project folder.")
 
+        replaced = overwrite and self.project_path.exists()
         # Overwrite protection: if overwrite=True, delete existing project folder
         if overwrite and self.project_path.exists():
             if not _looks_like_project(self.project_path):
@@ -155,7 +159,6 @@ class EMProject:
                     f"{self.project_path} exists but is not a cavsim3d project (no "
                     f"project.json, and it holds other files), so overwrite=True does "
                     f"not delete it. Choose another name, or remove the folder yourself.")
-            pr.info(f"Project '{self.name}' already exists and overwrite=True. Deleting old project...")
             self._force_rmtree(self.project_path)
             if self.project_path.exists():
                 raise RuntimeError(
@@ -164,18 +167,12 @@ class EMProject:
                     f"handle). Close anything using it and retry, or delete it manually."
                 )
 
-        # A fresh project must also start from a clean in-memory state: the
-        # solution cache and timing registry are module-level singletons that
-        # otherwise survive across project re-creations in the same kernel and
-        # can return stale results.  NOTE: this does NOT reload edited library
-        # code — in Jupyter, changes to cavsim3d source only take effect after a
-        # kernel restart or `%autoreload 2`.
+        # A fresh project must also start with no timings: their registry is a
+        # module-level singleton that otherwise survives across project
+        # re-creations in the same kernel.  NOTE: this does NOT reload edited
+        # library code — in Jupyter, changes to cavsim3d source only take effect
+        # after a kernel restart or `%autoreload 2`.
         if overwrite:
-            try:
-                from cavsim3d.geometry.component_registry import get_global_cache
-                get_global_cache().clear()
-            except Exception:
-                pass
             from cavsim3d.utils.timing import get_timing_registry
             get_timing_registry().clear()
             
@@ -194,16 +191,17 @@ class EMProject:
         self._beam = None
         
         # Automatic Loading or Creation
-        say = pr.milestone if self._announce else pr.debug
         if self.project_path.exists():
-            say(f"Project '{self.name}' exists. Loading...")
-            self._initial_load()
-            say(f"Project '{self.name}' loaded.")
+            with live.quiet():                 # it replays how it was built: not news
+                self._initial_load()
+            if self._announce:
+                live.line('Project', self.name, 'reopened', *self._contents())
         else:
             # In Jupyter, a new project opens with the banner (a reopened one has none)
             if self._announce:
                 self._show_welcome_banner()
-            say(f"Creating new project '{self.name}' at {self.project_path}")
+                live.line('Project', self.name, f'created in {self.base_dir}',
+                          'the earlier one is deleted' if replaced else '')
             self.project_path.mkdir(parents=True, exist_ok=True)
             self.geometry_path.mkdir(parents=True, exist_ok=True)
             self.mesh_path.mkdir(parents=True, exist_ok=True)
@@ -285,8 +283,14 @@ class EMProject:
             try:
                 self.geometry = BaseGeometry.load_geometry(
                     self.project_path, check_source=not self._read_only)
+            except NotImplementedError:
+                # a geometry class of the user's own: only its mesh was saved
+                pr.warning("The geometry is not restored: its class cannot rebuild itself",
+                           context=self.name,
+                           hint="the saved mesh and results are read as usual. To change the "
+                                "geometry, build it again and set proj.geometry")
             except Exception as e:
-                pr.warning(f"Could not load geometry: {e}")
+                pr.warning("Could not load the geometry", context=self.name, exc=e)
 
         # 2. Load Mesh SECOND (needed for FDS port modes)
         has_mesh = metadata.get("has_mesh", False)
@@ -298,19 +302,20 @@ class EMProject:
             try:
                 pm = ProjectManager(self.base_dir)
                 self.mesh = pm.load_ngs_mesh(self.mesh_path)
+            except MeshVersionError as e:
+                pr.warning("The saved mesh is not loaded", context=self.name, note=str(e))
             except Exception as e:
-                pr.warning(f"Could not load the saved mesh: {e}. generate_mesh() "
-                           "makes a new one.")
-            # A reloaded chain has no mesh of its own until meshed again; give
-            # it the project's, so proj.geo.show('mesh') works after reopening.
-            if (self.mesh is not None and self.geometry is not None
-                    and getattr(self.geometry, 'mesh', None) is None):
-                self.geometry.mesh = self.mesh
+                pr.warning("Could not load the saved mesh", context=self.name, exc=e,
+                           hint="`proj.generate_mesh()` makes a new one.")
+
+        outdated = self._mesh_outdated()
+        if outdated:
+            self.mesh = None
 
         # 3. Load Solver (FDS) LAST - needs mesh for port mode reconstruction
         if metadata.get("has_fds"):
             if not (self.fds_path / "config.json").exists():
-                pr.info("No saved solver state in fds/: the solver starts afresh.")
+                pr.info("no saved solver state in fds/: the solver starts afresh")
             else:
                 try:
                     # Pass mesh to load method so port modes can be reconstructed
@@ -319,12 +324,14 @@ class EMProject:
                         geometry=self.geometry,
                         mesh=self.mesh,  # Pass mesh here
                         order=self._order,
-                        bc=self.bc
+                        bc=self.bc,
+                        outdated=outdated
                     )
                 except Exception as e:
                     self._fds = None
-                    pr.warning(f"Could not load the saved solver state: {e}. The "
-                               "solver starts afresh: solve() again to recompute.")
+                    pr.warning("Could not load the saved results", context=self.name, exc=e,
+                               note="The solver starts afresh.",
+                               hint="`proj.fds.solve(...)` computes them again.")
 
             if self._fds:
                 self._fds._project_path = self.project_path
@@ -335,14 +342,55 @@ class EMProject:
                 if self.mesh and self._fds.mesh is None:
                     self._fds.mesh = self.mesh
 
+        # A reloaded chain has no mesh of its own until meshed again; give it the
+        # project's, so proj.geo.show('mesh') works after reopening (unless the
+        # geometry was changed after that mesh was solved).
+        if (self.mesh is not None and self.geometry is not None
+                and getattr(self.geometry, 'mesh', None) is None
+                and not (self._fds and self._fds._geometry_diffs())):
+            self.geometry.mesh = self.mesh
+        if self._fds:
+            self._fds._geometry_diffs()        # notes an unchanged geometry as known
+
         # Referenced parts: say so if a source moved or was re-solved since.
         try:
             from cavsim3d.solvers.netlist_persistence import check_references
             for msg in check_references(self.project_path):
-                pr.warning(f"{msg}. The saved results may be out of date: solve() "
-                           "again to refresh them (or localize() to keep copies).")
+                pr.warning(str(msg), context=self.name,
+                           note="The saved results may be out of date.",
+                           hint="`proj.fds.solve(...)` refreshes them; `proj.localize()` keeps "
+                                "copies from now on.")
         except Exception as e:
-            pr.warning(f"Could not check referenced projects: {e}")
+            pr.warning("Could not check the projects this one refers to", context=self.name,
+                       exc=e)
+
+    def _mesh_outdated(self) -> bool:
+        """True (with a warning) if the saved mesh of a glued chain has other ports than
+        the chain: an older version named the rest of the end face at a step, and faces
+        inside a part, as ports, and built a repeated part of a sub-assembly once."""
+        from cavsim3d.geometry.assembly import Assembly
+        g = self.geometry
+        if self.mesh is None or not isinstance(g, Assembly) or not g._port_info:
+            return False
+        axis = 'XYZ'.index(g.main_axis)
+        points = self.mesh.ngmesh.Coordinates()[:, axis]
+        names, on = self.mesh.GetBoundaries(), {}
+        for el in self.mesh.ngmesh.Elements2D():
+            name = names[el.index - 1]
+            if name.lower().startswith('port'):
+                at = [points[v.nr - 1] for v in el.vertices]
+                lo, hi = on.get(name, (np.inf, -np.inf))
+                on[name] = (min(lo, *at), max(hi, *at))
+        near = 1e-5 + 2e-3 * float(np.ptp(points))
+        if set(on) == set(g._port_info) and all(
+                abs(sum(on[p]) / 2 - info['position']) < near for p, info in g._port_info.items()):
+            return False
+        pr.warning("The saved mesh is not used", context=self.name,
+                   note="An older version took faces inside the chain for ports, or left out "
+                        "copies of a repeated part. The results solved on that mesh are not used "
+                        "either.",
+                   hint="`proj.fds.solve(...)` makes a new mesh and solves again.")
+        return True
 
     @property
     def geo(self) -> Optional[BaseGeometry]:
@@ -354,7 +402,7 @@ class EMProject:
         """Lazy initialization of the FrequencyDomainSolver."""
         if self._fds is None:
             if self.geometry is None:
-                raise RuntimeError("Cannot initialize solver without geometry.")
+                raise self._no_geometry("There is nothing to solve yet: the project has no geometry")
             from cavsim3d.solvers.frequency_domain import FrequencyDomainSolver
             self._fds = FrequencyDomainSolver(
                 geometry=self.geometry,
@@ -488,7 +536,7 @@ class EMProject:
     def add_beam_path(self, name: str, *, beta: float = 1.0, **position):
         """Add a voltage path: a line along ``main_axis`` without current.
 
-        Its voltage v = int E_a exp(j k_b s) ds adds a row to ``z_tilde`` /
+        Its voltage v = -int E_a exp(j k_b s) ds adds a row to ``z_tilde`` /
         ``s_csc`` (e.g. to read the field of a beam away from its own
         line).  Position keywords as in :meth:`add_beam`.  Returns the path.
         """
@@ -542,6 +590,7 @@ class EMProject:
             return {k: g._components[k].geometry for k in g._component_order}
         return {self._part_name or _default_part_name(g): g}
 
+    @pr.chainable
     def import_geometry(self, filepath: Union[str, Path], name: Optional[str] = None, *,
                         n: int = 1, flip: bool = False, after: Optional[str] = None,
                         before: Optional[str] = None, force: bool = False,
@@ -553,11 +602,13 @@ class EMProject:
         ``name`` (default: the file name) is replaced.  ``**kwargs`` go to the
         importer (``unit=``, ``auto_build=`` ...).  Returns the part.
         """
-        part = OCCImporter(str(filepath), **kwargs)
+        with live.quiet():
+            part = OCCImporter(str(filepath), **kwargs)
         name = name or Path(filepath).stem
         return self._add_part(name, part, n=n, flip=flip, after=after,
                               before=before, force=force)
 
+    @pr.chainable
     def create_primitive(self, primitive_type: str, name: Optional[str] = None, *,
                          n: int = 1, flip: bool = False, after: Optional[str] = None,
                          before: Optional[str] = None, force: bool = False,
@@ -607,9 +658,12 @@ class EMProject:
         if not cls:
             raise ValueError(f"Unknown primitive type: {primitive_type!r}. Known: "
                              f"{sorted(mapping)}")
-        return self._add_part(name or primitive_type.lower(), cls(**kwargs), n=n,
-                              flip=flip, after=after, before=before, force=force)
+        with live.quiet():
+            part = cls(**kwargs)
+        return self._add_part(name or primitive_type.lower(), part, n=n, flip=flip,
+                              after=after, before=before, force=force)
 
+    @pr.chainable
     def import_project(self, project_path: Union[str, Path], name: Optional[str] = None, *,
                        mode: str = 'reference', n: int = 1, after: Optional[str] = None,
                        before: Optional[str] = None, force: bool = False):
@@ -627,6 +681,7 @@ class EMProject:
         return self._add_part(name, handle, n=n, after=after, before=before,
                               force=force)
 
+    @pr.chainable
     def add(self, name: str, part, *, n: int = 1, flip: bool = False,
             after: Optional[str] = None, before: Optional[str] = None,
             force: bool = False):
@@ -634,6 +689,7 @@ class EMProject:
         return self._add_part(name, part, n=n, flip=flip, after=after,
                               before=before, force=force)
 
+    @pr.chainable
     def localize(self) -> int:
         """Copy every referenced project into this one, so it stands alone.
 
@@ -689,7 +745,7 @@ class EMProject:
             r["mode"] = "copy"
         npz.write_imports(self.project_path, imports)
         self.save()
-        pr.milestone(f"Localized {len(localized)} part(s): {sorted(localized)}")
+        live.line('Localized', self.name, f"{', '.join(sorted(localized))} copied into the project")
         return len(localized)
 
     def create_importer(self, filepath: Union[str, Path], **kwargs) -> 'OCCImporter':
@@ -703,6 +759,26 @@ class EMProject:
 
     def _add_part(self, name, part, n=1, flip=False, after=None, before=None,
                   force=False):
+        """Add *part* to the project and say so in one line."""
+        replaced = name in self.parts
+        added = self._place_part(name, part, n=n, flip=flip, after=after, before=before,
+                                 force=force)
+        if self._announce and added is part:
+            mesh = getattr(part, 'mesh', None)
+            solids = getattr(part, 'n_solids', 0)
+            live.line('Part', f'{name} \u00d7{n}' if n > 1 else name,
+                      f"project {part.project_path.name}, by {part.mode}"
+                      if hasattr(part, 'project_path') else
+                      Path(str(part.filepath)).name if getattr(part, 'filepath', None)
+                      else type(part).__name__,
+                      pr.plural(solids, 'solid') if isinstance(solids, int) and solids > 1 else '',
+                      f'{mesh.ne:,} elements' if mesh is not None else '',
+                      'flipped' if flip else '',
+                      'replaces the earlier one' if replaced else '')
+        return added
+
+    def _place_part(self, name, part, n=1, flip=False, after=None, before=None,
+                    force=False):
         from cavsim3d.geometry.assembly import _is_netlist_ref
         g = self.geometry
         simple = (n == 1 and not flip and after is None and before is None
@@ -739,7 +815,7 @@ class EMProject:
 
         if name in g._components or name in g._base_name_groups:
             if after is not None or before is not None:
-                pr.info(f"Part '{name}' replaced in place; after=/before= ignored.")
+                pr.notice(f"Part '{name}' is replaced where it is: after= and before= are not used")
             g.replace(name, part, n=n, flip=flip)
         else:
             g.add(name, part, n=n, flip=flip, after=after, before=before)
@@ -751,10 +827,9 @@ class EMProject:
         if not (self.has_mesh() or self.has_results()):
             return True
         if not force and not get_user_confirmation(
-            "\nWARNING: Changing the parts will invalidate the current mesh and "
-            "simulation results.\nDo you want to continue and delete existing results?"
+            "Changing the parts deletes the current mesh and results. Continue?"
         ):
-            pr.info("Keeping the existing parts and results.")
+            pr.info("the parts and the results are kept")
             return False
         self.invalidate_mesh()
         return True
@@ -763,36 +838,60 @@ class EMProject:
         """
         Generate mesh from current geometry.
 
-        Automatically invalidates existing simulation results if the mesh changes.
+        Existing results are deleted, after a question (``force=True`` skips it).  If
+        the geometry was assigned again or changed since they were solved, nothing is
+        asked: they stay when it is the same geometry and mesh, and otherwise until the
+        next solve replaces them.
         With a beam defined (:meth:`add_beam`), the mesh is curved to order 4
         unless ``curve_order`` is given: the beam impedance is sensitive to
         how closely the mesh follows curved walls.
         """
         if self.geometry is None:
-            raise RuntimeError("Cannot generate mesh without geometry.")
+            raise self._no_geometry("There is nothing to mesh yet: the project has no geometry")
         if self.beam_setup is not None and 'curve_order' not in kwargs:
             from cavsim3d.solvers.beam import BEAM_CURVE_ORDER
             kwargs['curve_order'] = BEAM_CURVE_ORDER
+
+        if (not force and self._fds is not None and self._fds._geometry_replaced()
+                and self._fds._netlist_assembly() is None and self.has_results()):
+            # The results are those of an earlier geometry, or of the same one made
+            # again by a script that runs once more: mesh it, then compare.
+            mesh = self._mesh_geometry(**kwargs)
+            if self._fds._geometry_diffs():
+                self._mesh = mesh              # the next solve() replaces the results
+            else:
+                pr.info("the mesh is the stored one: the results are kept")
+                self.geometry.mesh = self._mesh = self._fds.mesh
+                self._fds._geometry_diffs()
+            self.save()
+            return self.mesh
 
         if self.has_results():
             # force only skips the question: results of the old mesh must go
             # either way, or the next solve() would return them unchanged.
             if not force and not get_user_confirmation(
-                "\nWARNING: Re-generating the mesh will invalidate existing simulation results.\n"
-                "Do you want to continue and delete existing results?"
+                "A new mesh deletes the current results. Continue?"
             ):
-                pr.info("Aborting mesh generation.")
+                pr.info("the mesh and the results are kept")
                 return self.mesh
 
             self.invalidate_results()
 
-        self.mesh = self.geometry.generate_mesh(**kwargs)  # the setter saves
+        self.mesh = self._mesh_geometry(**kwargs)          # the setter saves
         if self.mesh is None:
             # A coupled chain has no project-level mesh (each part is meshed
             # when solved); still save, so changes made to the chain persist.
             self.save()
         return self.mesh
-    
+
+    def _mesh_geometry(self, **kwargs) -> Optional[Mesh]:
+        self.geometry._mesh_subject = self.name
+        with live.progress('Mesh', self.name) as run:
+            mesh = self.geometry.generate_mesh(**kwargs)
+            run.summary(*(getattr(self.geometry, '_mesh_summary', ()) if mesh is not None
+                          else ("each part has its own",)))
+        return mesh
+
     def draw_material_cf(self, which: str = 'eps'):
         """Draw the relative permittivity ('eps') or permeability ('mu') map."""
         self.fds.draw_material_cf(which)
@@ -822,7 +921,7 @@ class EMProject:
 
     def invalidate_mesh(self) -> None:
         """Invalidate the mesh and all downstream results (fom, rom, etc.)."""
-        pr.info(f"Invalidating mesh for project '{self.name}'...")
+        pr.info(f"the mesh of {self.name} is deleted")
         
         # 1. Physical Cleanup (Content only, preserve directory)
         if self.mesh_path.exists():
@@ -842,7 +941,7 @@ class EMProject:
 
     def invalidate_results(self) -> None:
         """Invalidate all simulation results (fom, rom, concat, etc.)."""
-        pr.info(f"Invalidating simulation results for project '{self.name}'...")
+        pr.info(f"the results of {self.name} are deleted")
         
         # 1. Physical Cleanup (Content only, preserve directories)
         for path in [self.fds_path, self.fom_path, self.foms_path, self.eigenmode_path]:
@@ -876,6 +975,10 @@ class EMProject:
         # _add_part sets the name itself.
         if not getattr(self, '_loading', False) and not getattr(self, '_setting_part', False):
             self._part_name = None
+            if self._fds is None and value is not self._geometry and self._mesh is not None:
+                # nothing solved yet: the mesh of the earlier geometry goes with it
+                self._mesh = None
+                (self.mesh_path / "mesh.pkl").unlink(missing_ok=True)
         self._geometry = value
         # Sync solver with new geometry object
         if self._fds:
@@ -955,7 +1058,7 @@ class EMProject:
         if self._read_only:
             pr.debug(f"Project {self.project_path} is open read-only: not saved.")
             return
-        pr.info(f"Saving project to {self.project_path}")
+        pr.debug(f"saving to {self.project_path}")
         
         # 1. Save Geometry
         if self.geometry:
@@ -1034,8 +1137,8 @@ class EMProject:
         """
         from cavsim3d.utils.timing import get_timing_registry
         reg = get_timing_registry()
-        text = reg.summary(title=f"TIMING SUMMARY - {self.name}")
-        print(text)
+        text = reg.summary(title=f"Times of {self.name}")
+        pr.echo(text)
         if save and reg.entries:
             try:
                 reg.save(self.project_path / "timing.json")
@@ -1100,6 +1203,49 @@ class EMProject:
             raise FileNotFoundError(f"No project '{name}' in {base_dir}.")
         # The __init__ already handles searching and automatic loading
         return cls(name=name, base_dir=base_dir)
+
+    def _no_geometry(self, what: str) -> Exception:
+        return RuntimeError(pr.error_text(
+            what, context=self.name,
+            hint="Add one with `proj.import_geometry(path)` or `proj.create_primitive(kind)`."))
+
+    def _contents(self) -> list:
+        """What the project holds, in a few words each."""
+        fds = self._fds
+        solved = fds is not None and self.has_results()
+        freqs = getattr(fds, 'frequencies', None)
+        if not solved and (self.fds_path / 'sections.json').exists():
+            solved = True                      # parts solved one by one
+        mesh = self.mesh
+        return [pr.plural(len(self.parts), 'part') if self.parts else 'no geometry yet',
+                f'{mesh.ne:,} elements' if mesh is not None else '',
+                ('solved' + (f', {sweep_text(freqs)}' if freqs is not None and len(freqs) else ''))
+                if solved else '']
+
+    def _view_message(self) -> pr.Message:
+        items = [pr.Item('folder', aside=str(self.project_path))]
+        for i, (name, part) in enumerate(self.parts.items()):
+            kind = f"project {part.project_path.name}" if hasattr(part, 'project_path') \
+                else type(part).__name__
+            items.append(pr.Item('parts' if i == 0 else '', aside=f"{name} · {kind}"))
+        if not self.parts:
+            items.append(pr.Item('parts', aside='none yet'))
+        if self.mesh is not None:
+            items.append(pr.Item('mesh', aside=f"{self.mesh.ne:,} elements"))
+        if self.beam_setup is not None:
+            items.append(pr.Item('beam', aside=self.beam_setup.describe()))
+        results = self._contents()[-1]
+        items += [pr.Item('results', aside=results or 'none yet'), pr.Item('')]
+        members = {'model': ('import_geometry()', 'create_primitive()', 'import_project()',
+                             'add_beam()') + (('generate_mesh()',) if self.parts else ()),
+                   'look at': ('parts', 'geometry', 'fds') if self.parts else ('parts',),
+                   'times': ('timing_summary()',) if results else ()}
+        items += [pr.Item(label, note='  '.join(f'`{n}`' for n in names))
+                  for label, names in members.items() if names]
+        hint = '' if results else (
+            'Run `proj.fds.solve(fmin=..., fmax=..., nsamples=...)`.' if self.parts else
+            'Add a part with `proj.import_geometry(path)` or `proj.create_primitive(kind)`.')
+        return pr.Message(None, 'Project', (self.name,), items, hint=hint)
 
     def __repr__(self) -> str:
         return f"EMProject({self.name}, path={self.project_path})"

@@ -129,7 +129,7 @@ class TestProjPipeline:
         proj = EMProject(name='p2', base_dir=str(tmp_path), overwrite=True)
         asm = proj.create_assembly(main_axis='Z')
         asm.add('cell', _section(), n=2)
-        with pytest.raises(RuntimeError, match='netlist'):
+        with pytest.raises(RuntimeError, match=r'Run proj\.fds\.solve\('):
             _ = proj.fds.foms
 
     def test_netlist_fom_level_concat_not_supported(self, tmp_path):

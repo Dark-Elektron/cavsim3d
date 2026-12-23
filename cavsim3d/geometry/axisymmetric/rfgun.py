@@ -1,9 +1,10 @@
 """VHF-type RF gun (cavsim2d's ``RFGun``)."""
 
-import warnings
 from typing import Optional
 
 import numpy as np
+
+import cavsim3d.utils.printing as pr
 
 from .base import AxisymmetricGeometry, _beampipe_option
 from .profile import Profile
@@ -147,10 +148,10 @@ class RFGun(AxisymmetricGeometry):
         # R9 is derived so that the wall returns to the axis here (r == x).
         # End exactly on the axis; rounded angles leave a small residual.
         if abs(r - x) > 1e-3 * x:
-            warnings.warn(
-                f'RFGun contour does not close: the exit aperture ends '
-                f'{(r - x) / self._s:.4g} {self.unit} off the axis. Check the '
-                'angles (radians) and lengths.', UserWarning, stacklevel=3)
+            pr.warning('The contour of the RF gun does not close',
+                       context=f'the exit aperture ends {(r - x) / self._s:.4g} {self.unit} '
+                               f'off the axis',
+                       hint='Check the lengths, and the angles, which are in radians.')
         prof.line_to(z, 0.0, 'PMC')                                # exit aperture
         return prof.close('AXI')
 

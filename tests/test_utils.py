@@ -56,30 +56,26 @@ class TestSolverThreshold:
             cs.solve(1, 2, 5)
             # Check that the solver type message mentions 'direct'
             debug_calls = [str(c) for c in mock_debug.call_args_list]
-            solver_msgs = [m for m in debug_calls if 'Solver' in m and 'direct' in m]
+            solver_msgs = [m for m in debug_calls if 'direct solver' in m]
             assert len(solver_msgs) > 0, (
                 f"Expected 'direct' solver message, got: {debug_calls}"
             )
 
-    def test_iterative_progress_reporting(self):
-        """Forcing iterative solver should report frequency progress."""
+    def test_an_iterative_sweep_counts_its_frequencies(self):
+        """The run around the solve counts one step per frequency."""
+        from cavsim3d.utils import progress as live
         cs = _make_concat_system(size=10)
-        cs.frequencies = np.linspace(1, 2, 10) * 1e9
+        counts = []
+        each = live.each
 
-        with mock.patch('cavsim3d.utils.printing.debug') as mock_debug, \
-             mock.patch('cavsim3d.utils.printing.running') as mock_running:
+        def counted(items):
+            for item in each(items):
+                counts.append((live.counting().count, live.counting().total))
+                yield item
+
+        with mock.patch.object(live, 'each', counted):
             cs.solve(1, 2, 10, solver_type='iterative')
-
-            # Check for "Solving N frequencies" running message
-            running_calls = [str(c) for c in mock_running.call_args_list]
-            assert any('10' in m and 'frequencies' in m for m in running_calls), (
-                f"Expected 'Solving 10 frequencies' message, got: {running_calls}"
-            )
-
-            # Check for frequency progress debug messages
-            debug_calls = [str(c) for c in mock_debug.call_args_list]
-            freq_msgs = [m for m in debug_calls if 'Frequency' in m]
-            assert len(freq_msgs) > 0, "Expected frequency progress messages"
+        assert counts == [(k, 10) for k in range(10)]
 
 
 if __name__ == "__main__":

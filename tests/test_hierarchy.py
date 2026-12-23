@@ -55,7 +55,7 @@ class TestFOMResult:
 
     def test_concatenate_single_warns(self):
         fom = make_fom()
-        with pytest.warns(UserWarning, match="not available on a single FOMResult"):
+        with pytest.warns(UserWarning, match="nothing to concatenate"):
             result = fom.concatenate()
         assert result is None
 
@@ -188,7 +188,7 @@ class TestNoAutoCompute:
     def test_fom_rom_does_not_auto_reduce(self):
         fom = make_fom()
         assert fom._rom_cache is None
-        with pytest.raises(RuntimeError, match="Call fom.reduce"):
+        with pytest.raises(RuntimeError, match=r"\.reduce\(tol=1e-6\)"):
             _ = fom.rom
 
     def test_fom_rom_returns_cached(self):
@@ -200,7 +200,7 @@ class TestNoAutoCompute:
     def test_fom_collection_roms_does_not_auto_reduce(self):
         coll = FOMCollection([make_fom('a'), make_fom('b')])
         assert coll._roms_cache is None
-        with pytest.raises(RuntimeError, match="Call foms.reduce"):
+        with pytest.raises(RuntimeError, match=r"\.reduce\(tol=1e-6\)"):
             _ = coll.roms
 
     def test_fom_collection_roms_returns_cached(self):
@@ -212,7 +212,7 @@ class TestNoAutoCompute:
     def test_fom_collection_concat_does_not_auto_concatenate(self):
         coll = FOMCollection([make_fom('a'), make_fom('b')])
         assert coll._concat_cache is None
-        with pytest.raises(RuntimeError, match="Call foms.concatenate"):
+        with pytest.raises(RuntimeError, match=r"\.concatenate\(\)"):
             _ = coll.concat
 
     def test_fom_collection_concat_returns_cached(self):
@@ -227,7 +227,7 @@ class TestNoAutoCompute:
         mor.n_domains = 1
         mor._concatenated = None  # Prevent MagicMock auto-attribute
         roms = ROMCollection(_mor_ref=mor)
-        with pytest.raises(RuntimeError, match="Call roms.concatenate"):
+        with pytest.raises(RuntimeError, match=r"\.concatenate\(\)"):
             _ = roms.concat
 
     def test_rom_collection_concat_returns_cached(self):

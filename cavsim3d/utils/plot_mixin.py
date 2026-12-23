@@ -4,6 +4,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import matplotlib.pyplot as plt
 
+from cavsim3d.utils.printing import error_text, notice
+
 
 
 
@@ -30,17 +32,20 @@ class PlotMixin:
     """
 
     # Default plot styles (can be overridden via kwargs)
-    _DEFAULT_PLOT_STYLE: Dict = {
-        # 'linewidth': 1.5,
-    }
+    _DEFAULT_PLOT_STYLE: Dict = {}
 
-    _DEFAULT_MARKER_STYLE: Dict = {
-        # 'markersize': 3,
-    }
+    _DEFAULT_MARKER_STYLE: Dict = {}
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _nothing_to_plot(self, what: str, args: str = "fmin=..., fmax=..., nsamples=...") -> Exception:
+        """The exception for a plot without data, naming the call that makes it."""
+        if not hasattr(self, '_need'):                  # an analytical or CST result
+            return RuntimeError(error_text(what, context=str(getattr(self, 'domain', '') or '')))
+        solver = self._typed() if hasattr(self, 'solve') else 'proj.fds'
+        return self._need(what, f"{solver}.solve({args})")
 
     def _get_freq_ghz(self) -> np.ndarray:
         return getattr(self, 'frequencies', None)
@@ -152,12 +157,12 @@ class PlotMixin:
         """
         freqs = self._get_freq_ghz()
         if freqs is None:
-            raise RuntimeError("No frequencies available — call solve() first.")
+            raise self._nothing_to_plot("Nothing to plot yet: there is no sweep")
         freq_ghz = freqs / 1e9
 
         s_dict = getattr(self, 'S_dict', None)
         if s_dict is None:
-            raise RuntimeError("No S-parameter data available.")
+            raise self._nothing_to_plot("There are no S-parameters to plot")
 
         if params is None:
             params = [k for k in s_dict.keys() if k != 'frequencies']
@@ -248,12 +253,12 @@ class PlotMixin:
         """
         freqs = self._get_freq_ghz()
         if freqs is None:
-            raise RuntimeError("No frequencies available — call solve() first.")
+            raise self._nothing_to_plot("Nothing to plot yet: there is no sweep")
         freq_ghz = freqs / 1e9
 
         z_dict = getattr(self, 'Z_dict', None)
         if z_dict is None:
-            raise RuntimeError("No Z-parameter data available.")
+            raise self._nothing_to_plot("There are no Z-parameters to plot")
 
         if params is None:
             params = [k for k in z_dict.keys() if k != 'frequencies']
@@ -338,34 +343,14 @@ class PlotMixin:
         -------
         fig, ax : matplotlib Figure and Axes
         """
-        # Try get_resonant_frequencies first, then fall back to get_eigenvalues
-        freqs_hz = None
         if hasattr(self, 'get_resonant_frequencies'):
-            try:
-                freqs_hz = self.get_resonant_frequencies()
-            except Exception:
-                pass
-
-        if freqs_hz is None and (hasattr(self, 'calculate_resonant_modes') or hasattr(self, 'get_eigenvalues')):
-            try:
-                if hasattr(self, 'calculate_resonant_modes'):
-                    res = self.calculate_resonant_modes()
-                    if isinstance(res, tuple):
-                        eigs = res[0]
-                    elif isinstance(res, dict):
-                        eigs = np.concatenate([v[0] for v in res.values()])
-                    else:
-                        eigs = res
-                else:
-                    eigs = self.get_eigenvalues()
-                if isinstance(eigs, dict):
-                    eigs = np.concatenate(list(eigs.values()))
-                eigs_pos = eigs[eigs > 0]
-                freqs_hz = np.sqrt(eigs_pos) / (2 * np.pi)
-            except Exception:
-                pass
-
-        if freqs_hz is None:
+            freqs_hz = self.get_resonant_frequencies()
+        elif hasattr(self, 'calculate_resonant_modes'):
+            res = self.calculate_resonant_modes()
+            eigs = (np.concatenate([v[0] for v in res.values()]) if isinstance(res, dict)
+                    else res[0])
+            freqs_hz = np.sqrt(eigs[eigs > 0]) / (2 * np.pi)
+        else:
             raise RuntimeError(
                 f"{self.__class__.__name__} does not expose calculate_resonant_modes() "
                 "or get_resonant_frequencies()."
@@ -459,10 +444,8 @@ class PlotMixin:
         """
         rd = getattr(self, '_residual_data', None)
         if rd is None:
-            raise RuntimeError(
-                "No residual data available. Run solve() with "
-                "solver_type='iterative' first."
-            )
+            raise self._nothing_to_plot("There are no residuals to plot",
+                                        "fmin=..., fmax=..., solver_type='iterative'")
         if what not in ('both', 'iterations', 'residual'):
             raise ValueError(f"Unknown what='{what}'. Use 'iterations', 'residual', or 'both'.")
 
@@ -474,8 +457,8 @@ class PlotMixin:
 
         verbose = kwargs.pop('verbose', True)
         if np.all(rd.get('iterations', 0) == 0) and verbose:
-            print(f"  Note: {base_label} residuals are zero. "
-                  f"This is expected when using a direct solver (solver_type='direct').")
+            notice("All residuals are zero: the direct solver takes no iterations",
+                   context=str(base_label))
 
         iters_all = np.asarray(rd.get('iterations_per_excitation', rd['iterations'][:, None]))
         res_all = np.asarray(rd.get('residuals_per_excitation', rd['residuals'][:, None]))

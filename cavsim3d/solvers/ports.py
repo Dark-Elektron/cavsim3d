@@ -31,11 +31,13 @@ from cavsim3d.core.constants import c0, mu0, Z0
 from cavsim3d.solvers.nedelec import check_kind, hcurl_flags
 from cavsim3d.utils.names import is_port_name, region_pattern
 import cavsim3d.utils.printing as pr
+from cavsim3d.utils import progress as live
 
-# PARDISO ships with MKL, which the macOS ngsolve wheels do not link, so a
-# fallback is needed there. UMFPACK is NOT it: it aborts with "Numeric
-# factorization failed" on the near-singular A(w) of an open structure (the
-# microstrip qTEM port), where PARDISO survives by perturbing tiny pivots.
+# PARDISO comes from MKL, which is not installed on macOS (the mkl package is a
+# dependency elsewhere), so a fallback is needed there. UMFPACK is NOT it: it
+# aborts with "Numeric factorization failed" on the near-singular A(w) of an
+# open structure (the microstrip qTEM port), where PARDISO survives by
+# perturbing tiny pivots.
 # sparsecholesky is NGSolve's built-in LDL^T -- always compiled into the wheel,
 # no external dependency -- and factors those systems fine.
 _DIRECT_SOLVER = "sparsecholesky" if platform.system() == "Darwin" else "pardiso"
@@ -70,6 +72,16 @@ def _free_dofs(fes, region) -> np.ndarray:
     dofs = BitArray(fes.FreeDofs())
     dofs &= fes.GetDofs(region)
     return np.flatnonzero(np.asarray(dofs, dtype=bool))
+
+
+def _csr(mat) -> sp.csr_matrix:
+    """scipy CSR view of an NGSolve sparse matrix, at its full size.
+
+    NGSolve >= 6.2.2604 stores only the entries a form's integrators touch, so
+    a port-face form on the volume space has empty trailing columns; scipy
+    would infer a narrower matrix from ``CSR()`` alone.
+    """
+    return sp.csr_matrix(mat.CSR(), shape=(mat.height, mat.width))
 
 
 def _dense_block(mat, rows, cols=None) -> np.ndarray:
@@ -308,6 +320,18 @@ class PortGeometry:
     inner_radius: Optional[float] = None  # inner radius for coaxial ports
     fit_error: float = 0.0
 
+    def describe(self) -> str:
+        """The shape with its size: ``rectangular 100 × 50 mm``."""
+        def mm(length):
+            return f"{length * 1e3:.4g}"
+        if self.type == PortGeometryType.RECTANGULAR and self.a and self.b:
+            return f"rectangular {mm(self.a)} × {mm(self.b)} mm"
+        if self.type == PortGeometryType.COAXIAL and self.radius and self.inner_radius:
+            return f"coaxial, radii {mm(self.inner_radius)} and {mm(self.radius)} mm"
+        if self.type == PortGeometryType.CIRCULAR and self.radius:
+            return f"circular, radius {mm(self.radius)} mm"
+        return f"{self.type.value} shape, {self.area * 1e6:.4g} mm²"
+
 
 @dataclass
 class AnalyticMode:
@@ -319,9 +343,12 @@ class AnalyticMode:
     degeneracy: int = 1
 
 
-class PortEigenmodeSolver:
+class PortEigenmodeSolver(pr.Viewable):
     """
     Port eigenmode solver with analytic or numeric computation.
+
+    Shown (in a notebook, or with ``print``) it lists each port with its shape, and
+    its modes with their cutoff frequencies.
     """
 
     #: Reference impedance for TEM ports: "line" (CST default) or "wave".
@@ -889,34 +916,28 @@ class PortEigenmodeSolver:
         max_m, max_n = 5, 5
 
         for m in range(max_m):
-            try:
-                zeros = jnp_zeros(m, max_n)
-                for n, p_mn in enumerate(zeros, 1):
-                    kc = float(p_mn) / R
-                    if m == 0:
-                        modes.append(AnalyticMode(type='TE', indices=(m, n), kc=kc, degeneracy=1))
-                    else:
-                        modes.append(AnalyticMode(type='TE', indices=(m, n), kc=kc,
-                                                  polarization='cos', degeneracy=2))
-                        modes.append(AnalyticMode(type='TE', indices=(m, n), kc=kc,
-                                                  polarization='sin', degeneracy=2))
-            except Exception:
-                pass
+            zeros = jnp_zeros(m, max_n)
+            for n, p_mn in enumerate(zeros, 1):
+                kc = float(p_mn) / R
+                if m == 0:
+                    modes.append(AnalyticMode(type='TE', indices=(m, n), kc=kc, degeneracy=1))
+                else:
+                    modes.append(AnalyticMode(type='TE', indices=(m, n), kc=kc,
+                                              polarization='cos', degeneracy=2))
+                    modes.append(AnalyticMode(type='TE', indices=(m, n), kc=kc,
+                                              polarization='sin', degeneracy=2))
 
         for m in range(max_m):
-            try:
-                zeros = jn_zeros(m, max_n)
-                for n, p_mn in enumerate(zeros, 1):
-                    kc = float(p_mn) / R
-                    if m == 0:
-                        modes.append(AnalyticMode(type='TM', indices=(m, n), kc=kc, degeneracy=1))
-                    else:
-                        modes.append(AnalyticMode(type='TM', indices=(m, n), kc=kc,
-                                                  polarization='cos', degeneracy=2))
-                        modes.append(AnalyticMode(type='TM', indices=(m, n), kc=kc,
-                                                  polarization='sin', degeneracy=2))
-            except Exception:
-                pass
+            zeros = jn_zeros(m, max_n)
+            for n, p_mn in enumerate(zeros, 1):
+                kc = float(p_mn) / R
+                if m == 0:
+                    modes.append(AnalyticMode(type='TM', indices=(m, n), kc=kc, degeneracy=1))
+                else:
+                    modes.append(AnalyticMode(type='TM', indices=(m, n), kc=kc,
+                                              polarization='cos', degeneracy=2))
+                    modes.append(AnalyticMode(type='TM', indices=(m, n), kc=kc,
+                                              polarization='sin', degeneracy=2))
 
         modes.sort(key=lambda mode: (mode.kc, mode.polarization or ''))
         return modes[:nmodes * 2 + 4]
@@ -1235,123 +1256,105 @@ class PortEigenmodeSolver:
               port_voltage_path: Optional[Dict[str, Tuple]] = None,
               port_eps_max: Optional[Dict[str, float]] = None,
               ) -> Tuple[Dict, Dict]:
-        pr.running("Calculating Port Eigenmodes...")
-        pr.info("=" * 60)
-        pr.info(f"  Mode source: {self.mode_source}")
-        pr.info(f"  Polarization angle: {np.degrees(self.polarization_angle):.1f}°")
-        pr.info(f"  Requested modes per port: {nmodes}")
-        pr.info("-" * 60)
+        with live.progress('port modes') as run:
+            # Group boundary faces into logical ports (composite / inhomogeneous
+            # qTEM ports split by material collapse to a single logical port).
+            self.port_face_region = group_port_faces(self.mesh.GetBoundaries())
+            ports = sorted_logical_ports(self.port_face_region)
 
-        # Group boundary faces into logical ports (composite / inhomogeneous
-        # qTEM ports split by material collapse to a single logical port).
-        self.port_face_region = group_port_faces(self.mesh.GetBoundaries())
-        ports = sorted_logical_ports(self.port_face_region)
+            if not ports:
+                raise ValueError("No ports found in mesh")
 
-        if not ports:
-            raise ValueError("No ports found in mesh")
+            _qtem = set(qtem_ports or [])
+            _eps_bnd = dict(port_eps_bnd or {})
+            _cond_bbnd = dict(port_conductor_bbnd or {})
+            _vpath = dict(port_voltage_path or {})
+            _eps_max = dict(port_eps_max or {})
 
-        _qtem = set(qtem_ports or [])
-        _eps_bnd = dict(port_eps_bnd or {})
-        _cond_bbnd = dict(port_conductor_bbnd or {})
-        _vpath = dict(port_voltage_path or {})
-        _eps_max = dict(port_eps_max or {})
+            # Resolve modes-per-port: an int applies to every port; a dict maps
+            # port name -> count (ports not listed default to 1).
+            _mode_counts = resolve_port_mode_counts(nmodes, ports)
 
-        # Resolve modes-per-port: an int applies to every port; a dict maps
-        # port name -> count (ports not listed default to 1).
-        _mode_counts = resolve_port_mode_counts(nmodes, ports)
+            def _nmodes_for(port: str) -> int:
+                return _mode_counts[port]
 
-        def _nmodes_for(port: str) -> int:
-            return _mode_counts[port]
+            fes_full = HCurl(self.mesh, order=self.order, **hcurl_flags(self.nedelec), dirichlet=self.bc)
 
-        fes_full = HCurl(self.mesh, order=self.order, **hcurl_flags(self.nedelec), dirichlet=self.bc)
+            # Detect geometry for all ports
+            for port in ports:
+                geometry = self._detect_port_geometry(port)
+                self.port_geometries[port] = geometry
+                self.port_normals[port] = geometry.normal
+                self.port_tangent_frames[port] = (geometry.t1, geometry.t2)
+                self.port_orientation_factors[port] = self._compute_orientation_factor(geometry.normal)
+                self.port_polarizations[port] = self._compute_polarization_vector(geometry.t1, geometry.t2)
 
-        # Detect geometry for all ports
-        for port in ports:
-            geometry = self._detect_port_geometry(port)
-            self.port_geometries[port] = geometry
-            self.port_normals[port] = geometry.normal
-            self.port_tangent_frames[port] = (geometry.t1, geometry.t2)
-            self.port_orientation_factors[port] = self._compute_orientation_factor(geometry.normal)
-            self.port_polarizations[port] = self._compute_polarization_vector(geometry.t1, geometry.t2)
+                pr.debug(f"{port}: {geometry.describe()} (fit error {geometry.fit_error:.4f})")
 
-            pr.info(f"  {port}: {geometry.type.value} (fit error: {geometry.fit_error:.4f})")
-            if geometry.type == PortGeometryType.RECTANGULAR:
-                pr.debug(f"    a={geometry.a:.6f}, b={geometry.b:.6f}")
-            elif geometry.type == PortGeometryType.CIRCULAR:
-                pr.debug(f"    R={geometry.radius:.6f}")
-            elif geometry.type == PortGeometryType.COAXIAL:
-                pr.debug(f"    R_outer={geometry.radius:.6f}, R_inner={geometry.inner_radius:.6f}")
+            if self.mode_source == 'analytic':
+                unsupported = [p for p, g in self.port_geometries.items()
+                               if g.type == PortGeometryType.UNKNOWN and p not in _qtem]
+                if unsupported:
+                    raise ValueError(
+                        f"Analytic modes requested but ports {unsupported} have "
+                        f"unsupported geometry. Use mode_source='numeric' instead."
+                    )
 
-        if self.mode_source == 'analytic':
-            unsupported = [p for p, g in self.port_geometries.items()
-                           if g.type == PortGeometryType.UNKNOWN and p not in _qtem]
-            if unsupported:
-                raise ValueError(
-                    f"Analytic modes requested but ports {unsupported} have "
-                    f"unsupported geometry. Use mode_source='numeric' instead."
-                )
+            # ────────────────────────────────────────────────────────────────
+            # Precompute boundary mass matrix ONCE per port
+            # ────────────────────────────────────────────────────────────────
+            u_full, v_full = fes_full.TnT()
+            self.port_mass_matrices.clear()
+            self.port_mass_forms.clear()
 
-        # ────────────────────────────────────────────────────────────────
-        # Precompute boundary mass matrix ONCE per port
-        # ────────────────────────────────────────────────────────────────
-        pr.debug("  Precomputing boundary mass matrices (once per port)...")
-        u_full, v_full = fes_full.TnT()
-        self.port_mass_matrices.clear()
-        self.port_mass_forms.clear()
+            for port in ports:
+                m_form = BilinearForm(InnerProduct(u_full.Trace(), v_full.Trace()) * ds(self._region(port)),
+                                      check_unused=False)
+                with TaskManager():
+                    m_form.Assemble()
+                M_bnd = _csr(m_form.mat)
+                self.port_mass_matrices[port] = M_bnd
+                self.port_mass_forms[port] = m_form   # ← keeps C++ matrix alive
 
-        for port in ports:
-            m_form = BilinearForm(InnerProduct(u_full.Trace(), v_full.Trace()) * ds(self._region(port)),
-                                  check_unused=False)
-            with TaskManager():
-                m_form.Assemble()
-            M_bnd = sp.csr_matrix(m_form.mat.CSR())
-            self.port_mass_matrices[port] = M_bnd
-            self.port_mass_forms[port] = m_form   # ← keeps C++ matrix alive
+            # Solve for each port
+            # Determine which ports are internal (interface) vs external
+            _internal_ports = set(internal_ports) if internal_ports else set()
 
-        pr.debug(f"    Done for {len(ports)} port(s)")
+            for port in ports:
+                geometry = self.port_geometries[port]
+                is_internal = port in _internal_ports
 
-        # Solve for each port
-        pr.debug(f"  Port order: {ports}")
-        # Determine which ports are internal (interface) vs external
-        _internal_ports = set(internal_ports) if internal_ports else set()
-
-        for port in ports:
-            geometry = self.port_geometries[port]
-            is_internal = port in _internal_ports
-
-            nm_port = _nmodes_for(port)
-            # A composite (multi-face) port is only supported as a quasi-TEM port;
-            # the analytic/numeric TE/TM/TEM solvers below take the port name as a
-            # single mesh region and would silently see an empty region otherwise.
-            if port not in _qtem and self._region(port) != port:
-                raise NotImplementedError(
-                    f"Port '{port}' groups multiple mesh faces "
-                    f"('{self._region(port)}') but is not a quasi-TEM port. "
-                    f"Multi-face composite ports are currently supported only as "
-                    f"quasi-TEM ports — add '{port}' to qtem_ports, or give the "
-                    f"port a single boundary face.")
-            if port in _qtem:
-                pr.debug(f"  Quasi-TEM calculation for port {port} ({nm_port} mode(s))")
-                self._solve_port_qtem(
-                    port, nm_port, fes_full,
-                    eps_r_bnd=_eps_bnd.get(port),
-                    cond_bbnd=_cond_bbnd.get(port),
-                    k0_ref=k0_ref,
-                    voltage_path=_vpath.get(port),
-                    eps_max=_eps_max.get(port),
-                )
-            elif self.mode_source == 'analytic':
-                if is_internal and self.mode_source_internal == 'numeric':
-                    pr.debug(f"  Numeric calculation for internal port {port} ({nm_port} mode(s))")
-                    self._solve_port_numeric(port, nm_port, fes_full)
+                nm_port = _nmodes_for(port)
+                # A composite (multi-face) port is only supported as a quasi-TEM port;
+                # the analytic/numeric TE/TM/TEM solvers below take the port name as a
+                # single mesh region and would silently see an empty region otherwise.
+                if port not in _qtem and self._region(port) != port:
+                    raise NotImplementedError(
+                        f"Port '{port}' groups multiple mesh faces "
+                        f"('{self._region(port)}') but is not a quasi-TEM port. "
+                        f"Multi-face composite ports are currently supported only as "
+                        f"quasi-TEM ports — add '{port}' to qtem_ports, or give the "
+                        f"port a single boundary face.")
+                if port in _qtem:
+                    pr.debug(f"{port}: {nm_port} quasi-TEM mode(s)")
+                    self._solve_port_qtem(
+                        port, nm_port, fes_full,
+                        eps_r_bnd=_eps_bnd.get(port),
+                        cond_bbnd=_cond_bbnd.get(port),
+                        k0_ref=k0_ref,
+                        voltage_path=_vpath.get(port),
+                        eps_max=_eps_max.get(port),
+                    )
+                elif self.mode_source == 'analytic':
+                    if is_internal and self.mode_source_internal == 'numeric':
+                        pr.debug(f"{port}: {nm_port} numeric mode(s), internal port")
+                        self._solve_port_numeric(port, nm_port, fes_full)
+                    else:
+                        self._solve_port_analytic(port, geometry, nm_port, fes_full)
                 else:
-                    pr.debug(f"  Analytic calculation for port {port} ({nm_port} mode(s))")
-                    self._solve_port_analytic(port, geometry, nm_port, fes_full)
-            else:
-                self._solve_port_numeric(port, nm_port, fes_full)
+                    self._solve_port_numeric(port, nm_port, fes_full)
 
-        pr.done(f"Port eigenmodes complete: {sum(len(m) for m in self.port_modes.values())} total modes")
-
+            run.summary(*self._mode_summary())
         return self.port_modes, self.port_basis
 
     def _solve_port_analytic(self, port: str, geometry: PortGeometry, nmodes: int, fes_full: HCurl) -> None:
@@ -1402,12 +1405,14 @@ class PortEigenmodeSolver:
             )))
 
             if norm_sq < 1e-15:
+                name = f"{amode.type}{amode.indices[0]}{amode.indices[1]}"
                 pr.warning(
-                    f"Port {port} mode {mode_idx} ({amode.type}_{amode.indices[0]}{amode.indices[1]}) "
-                    f"has near-zero norm ({norm_sq:.2e}). "
-                    f"The mode field may be misaligned with the port boundary. "
-                    f"Check port geometry detection and coordinate system."
-                )
+                    "A port mode was left out: its field vanishes on the port",
+                    context=(port, name), items=[('norm', norm_sq)],
+                    note="The analytic field does not lie on the port face, so its shape was "
+                         "probably detected wrongly.",
+                    hint="`fds.print_port_map()` shows the shape found at each port; "
+                         "`mode_source='numeric'` solves for the modes instead.")
                 continue
 
             mode_gf.vec.data /= np.sqrt(norm_sq)
@@ -1432,11 +1437,10 @@ class PortEigenmodeSolver:
                 pol_angle = self.polarization_angle
             self.port_mode_polarizations[port][mode_idx] = pol_angle
 
-            m, n = amode.indices
-            mode_name = f"{amode.type}_{m}{n}"
             pol_str = f" ({amode.polarization})" if amode.polarization else ""
-            print(f"\t{port} mode {mode_idx}: {mode_name}{pol_str}, "
-                  f"kc={amode.kc:.4f}, sigma={sigma:+.0f}")
+            pr.info(f"{port} mode {mode_idx}: {self.short_mode_name(port, mode_idx)}{pol_str}, "
+                    f"cutoff {self._cutoff_hz(port, amode.kc) / 1e9:.4f} GHz "
+                    f"(kc {amode.kc:.4f} 1/m), sigma {sigma:+.0f}")
 
             mode_idx += 1
 
@@ -1491,13 +1495,12 @@ class PortEigenmodeSolver:
                 self.port_mode_degeneracies[port][mode_idx] = degeneracy
 
                 pol_deg = np.degrees(pol_angle) % 360
-                degen_str = f", degen={degeneracy}" if degeneracy > 1 else ""
-                pol_str = f", pol={pol_deg:.0f}°" if degeneracy > 1 else ""
-                
-                print(f"\t  {port} mode {mode_idx}: kc={kc:.4f}, "
-                    f"type={group_type}, fc={self._cutoff_hz(port, kc) / 1e9:.4f} GHz, "
-                    f"sigma={sigma:+.0f}, phase={'+' if phase_sign > 0 else '-'}"
-                    f"{pol_str}{degen_str}")
+                degen_str = (f", polarisation {pol_deg:.0f}° of {degeneracy}"
+                             if degeneracy > 1 else "")
+                pr.info(f"{port} mode {mode_idx}: {group_type}, "
+                        f"cutoff {self._cutoff_hz(port, kc) / 1e9:.4f} GHz "
+                        f"(kc {kc:.4f} 1/m), sigma {sigma:+.0f}, "
+                        f"phase {'+' if phase_sign > 0 else '-'}{degen_str}")
 
                 mode_idx += 1
         if mode_idx < nmodes:
@@ -1506,7 +1509,6 @@ class PortEigenmodeSolver:
                 f"{nmodes} requested. Refine the mesh at the port (smaller maxh), "
                 f"raise the element order, or use mode_source='analytic' for a "
                 f"rectangular, circular or coaxial cross-section.")
-        print()
 
     # =========================================================================
     # Quasi-TEM (inhomogeneous / microstrip) port modes
@@ -1642,7 +1644,8 @@ class PortEigenmodeSolver:
                 definedon=port_region)))
             if norm_sq < 1e-20:
                 continue
-            Et_real.vec.data /= np.sqrt(norm_sq)
+            sign = self._mode_direction(Et_real, port_region, voltage_path, port)
+            Et_real.vec.data *= sign / np.sqrt(norm_sq)
 
             # Power-voltage characteristic (line) impedance for S renormalisation
             zpv = self._compute_qtem_zpv(Et_c, b.real, omega, port_region,
@@ -1663,8 +1666,8 @@ class PortEigenmodeSolver:
             self.port_eps_eff[port][kept] = complex(ee)
             self.port_line_impedance[port][kept] = complex(zpv)
 
-            print(f"\t{port} mode {kept}: qTEM, eps_eff={ee.real:.4f}, "
-                  f"beta={b.real:.3f} rad/m, Z_PV={zpv.real:.2f} ohm")
+            pr.info(f"{port} mode {kept}: qTEM, eps_eff {ee.real:.4f}, "
+                    f"beta {b.real:.3f} rad/m, Z_PV {zpv.real:.2f} Ohm")
             kept += 1
 
         if kept == 0:
@@ -1704,6 +1707,38 @@ class PortEigenmodeSolver:
         gf.Set(rot.real, definedon=port_region)
         return gf
 
+    def _mode_direction(self, Et, port_region, voltage_path: Optional[Tuple],
+                        port: Optional[str]) -> float:
+        """+1 or -1: the sign that gives a real mode a fixed direction.
+
+        An eigensolver returns a mode with either sign, and S21 between two
+        ports follows the product of theirs.  The voltage along ``voltage_path``
+        (ground -> strip) is made positive or, without one, the first moment of
+        the field that is not about zero.
+        """
+        def integral(f):
+            return float(np.real(Integrate(f, self.mesh, BND, definedon=port_region)))
+
+        size = np.sqrt(max(integral(InnerProduct(Et, Et)), 0.0))
+        area = integral(CoefficientFunction(1.0))
+        if voltage_path is not None:
+            length = float(np.linalg.norm(np.subtract(voltage_path[1], voltage_path[0])))
+            V = float(np.real(self._path_voltage(Et, voltage_path, port)))
+            if np.isfinite(V) and abs(V) > 1e-3 * size * length / max(np.sqrt(area), 1e-300):
+                return 1.0 if V > 0 else -1.0
+        centre = [integral(c) / area for c in (x, y, z)]
+        arm = [c - c0_ for c, c0_ in zip((x, y, z), centre)]
+        radius = np.sqrt(area)
+        moments = [(Et[k], 1.0) for k in range(3)]
+        moments += [(Et[k] * arm[j], radius) for k in range(3) for j in range(3)]
+        moments += [(Et[k] * arm[j] * arm[i], radius ** 2)
+                    for k in range(3) for j in range(3) for i in range(j, 3)]
+        for f, scale in moments:
+            m = integral(f)
+            if abs(m) > 1e-2 * size * np.sqrt(area) * scale:
+                return 1.0 if m > 0 else -1.0
+        return 1.0
+
     def _compute_qtem_zpv(self, Et_complex, beta_real: float, omega: float,
                           port_region, voltage_path: Optional[Tuple],
                           port: Optional[str] = None) -> complex:
@@ -1720,12 +1755,21 @@ class PortEigenmodeSolver:
         if P <= 0 or voltage_path is None:
             return complex('nan')
 
+        V = self._path_voltage(Et_complex, voltage_path, port)
+        # Degenerate path (all point evaluations failed / near-zero voltage):
+        # return NaN so the impedance lookup falls back cleanly rather than
+        # renormalising S to ~0 ohm.
+        if not np.isfinite(V) or abs(V) < 1e-12:
+            return complex('nan')
+        return complex(abs(V) ** 2 / (2.0 * P))
+
+    def _path_voltage(self, Et, voltage_path: Tuple, port: Optional[str]) -> complex:
+        """Line integral of a port field along ``voltage_path`` (start, end)."""
         p0 = np.asarray(voltage_path[0], dtype=float)
         p1 = np.asarray(voltage_path[1], dtype=float)
         seg = p1 - p0
         n_samp = 200
         ts = np.linspace(0.0, 1.0, n_samp)
-        V = 0j
         Evals = np.zeros(n_samp, dtype=complex)
         # only points on the port face are located (NGSolve's point search
         # can crash for a point just off a curved mesh)
@@ -1747,19 +1791,13 @@ class PortEigenmodeSolver:
             if tris is not None and not face_contains_point(tris, pt, t1, t2):
                 continue                            # off the face: E = 0
             try:
-                val = Et_complex(self.mesh(pt[0], pt[1], pt[2], BND))
+                val = Et(self.mesh(pt[0], pt[1], pt[2], BND))
                 Evals[j] = complex(np.dot([complex(v) for v in val], seg)
                                    / (np.linalg.norm(seg) + 1e-30))
             except Exception:
                 Evals[j] = 0j
         dl = np.linalg.norm(seg)
-        V = _trapezoid(Evals, ts) * dl
-        # Degenerate path (all point evaluations failed / near-zero voltage):
-        # return NaN so the impedance lookup falls back cleanly rather than
-        # renormalising S to ~0 ohm.
-        if not np.isfinite(V) or abs(V) < 1e-12:
-            return complex('nan')
-        return complex(abs(V) ** 2 / (2.0 * P))
+        return _trapezoid(Evals, ts) * dl
 
     # =========================================================================
     # Optimized basis vector creation
@@ -1985,7 +2023,7 @@ class PortEigenmodeSolver:
                                   check_unused=False)
             with TaskManager():
                 m_form.Assemble()
-            M_bnd = sp.csr_matrix(m_form.mat.CSR())
+            M_bnd = _csr(m_form.mat)
             solver.port_mass_matrices[port] = M_bnd
             solver.port_mass_forms[port] = m_form
 
@@ -2014,9 +2052,11 @@ class PortEigenmodeSolver:
                 if len(vec_array) == mode_gf.vec.size:
                     mode_gf.vec.FV().NumPy()[:] = vec_array
                 else:
-                    pr.warning(f"Vector size mismatch for {port} mode {mode}. "
-                          f"Expected {mode_gf.vec.size}, got {len(vec_array)}. "
-                          f"Mode will need to be recomputed.")
+                    pr.warning("A saved port mode does not fit the mesh and reads as zero",
+                               context=(f"{port} mode {mode}",),
+                               items=[("unknowns saved", len(vec_array)),
+                                      ("unknowns now", mode_gf.vec.size)],
+                               hint="Solve again with `rerun=True`.")
                     # Set to zero - mode needs recomputation
                     mode_gf.vec[:] = 0
 
@@ -2028,8 +2068,7 @@ class PortEigenmodeSolver:
                     mode_gf, port, fes_full
                 )
 
-        print(f"Restored PortEigenmodeSolver with {len(ports)} ports, "
-              f"{sum(len(m) for m in solver.port_modes.values())} total modes")
+        pr.debug(f"port modes read: {len(ports)} ports, {solver.get_total_num_modes()} modes")
 
         return solver
 
@@ -2040,7 +2079,7 @@ class PortEigenmodeSolver:
         data = self.to_save_dict()
         with open(filepath, 'wb') as f:
             pickle.dump(data, f)
-        pr.debug(f"Saved port modes to {filepath}")
+        pr.debug(f"port modes saved: {filepath}")
 
     @classmethod
     def load_from_file(
@@ -2143,12 +2182,20 @@ class PortEigenmodeSolver:
             apre.Assemble()
 
             # Gradient projection to remove null-space (curl-free fields)
-            # These are gradients of H1 functions that satisfy the Dirichlet BC
+            # These are gradients of H1 functions that satisfy the Dirichlet BC.
+            # Only the free DOFs on the face: the others have empty rows, which
+            # only PARDISO's pivot perturbation got through.  A face without
+            # any (order 1 on a coarse face) has no gradients to remove, and
+            # PARDISO rejects the empty system.
             G, fes_h1 = fes_te.CreateGradient()
-            GT = G.CreateTranspose()
-            math1 = GT @ m.mat @ G
-            invh1 = math1.Inverse(inverse=_DIRECT_SOLVER, freedofs=fes_h1.FreeDofs())
-            proj = IdentityMatrix(fes_te.ndof) - G @ invh1 @ GT @ m.mat
+            h1_free = BitArray(fes_h1.FreeDofs())
+            h1_free &= fes_h1.GetDofs(port_region)
+            proj = IdentityMatrix(fes_te.ndof)
+            if h1_free.NumSet():
+                GT = G.CreateTranspose()
+                math1 = GT @ m.mat @ G
+                invh1 = math1.Inverse(inverse=_DIRECT_SOLVER, freedofs=h1_free)
+                proj = proj - G @ invh1 @ GT @ m.mat
             projpre = proj @ pre.mat
 
             te_dofs = _free_dofs(fes_te, port_region)
@@ -2314,24 +2361,6 @@ class PortEigenmodeSolver:
 
         return modes, cutoffs
 
-    def _solve_tem_mode(self, port: str):
-        """First TEM mode of a port cross-section, or ``None``.
-
-        TEM fields are the kc = 0 eigenpairs of the gradient-projected TE
-        problem (see :meth:`_solve_te_modes`).  A Dirichlet Laplace problem
-        cannot find them: with the potential pinned to zero on every conductor
-        it has no zero eigenvalue.
-        """
-        _modes, _cutoffs, tem = self._solve_te_modes(port, 4)
-        return tem[0] if tem else None
-
-    def _classify_mode_type(self, mode, port, normal):
-        port_region = self.mesh.Boundaries(port)
-        n_cf = CoefficientFunction(tuple(normal))
-        E_n_sq = float(np.real(Integrate(InnerProduct(mode, n_cf)**2, self.mesh, BND, definedon=port_region)))
-        E_tot_sq = float(np.real(Integrate(InnerProduct(mode, mode), self.mesh, BND, definedon=port_region)))
-        return 'TM' if E_tot_sq > 1e-15 and E_n_sq / E_tot_sq >= 0.01 else 'TE'
-
     def _group_degenerate_modes(self, modes, cutoffs, types, tol=1e-3):
         if not modes:
             return []
@@ -2454,15 +2483,7 @@ class PortEigenmodeSolver:
         returns None for them, also for the higher (TE11, ...) modes of a
         coaxial port.
         """
-        p_key = port
-        if p_key not in self.port_geometries and isinstance(port, str):
-            if port.isdigit():
-                p_key = int(port)
-            elif port.lower().startswith('port'):
-                try:
-                    p_key = int(port[4:])
-                except ValueError:
-                    pass
+        p_key = self._port_key(port, self.port_geometries)
         types = getattr(self, 'port_mode_types', {}) or {}
         mode_type = (types.get(port) or types.get(p_key) or {}).get(mode)
         if mode_type is not None and mode_type != 'TEM':
@@ -2479,27 +2500,27 @@ class PortEigenmodeSolver:
         # dielectric-filled coax would otherwise silently be treated as air.
         return complex(self._port_eta(p_key) / (2 * np.pi) * np.log(b / a))
 
+    @staticmethod
+    def _port_key(port, known):
+        """The key of *port* in *known*: the name itself, or its number where the
+        data are keyed by number (``'port1'`` or ``'1'`` -> ``1``)."""
+        if port not in known and isinstance(port, str):
+            number = port[4:] if port.lower().startswith('port') else port
+            if number.isdigit():
+                return int(number)
+        return port
+
+    def _no_such_mode(self, port, mode) -> KeyError:
+        return KeyError(f"Port '{port}' with mode {mode} not found in solver data. "
+                        f"Available ports: {list(self.port_cutoff_kc)}")
+
     def get_port_wave_impedance(self, port: str, mode: int, freq: float) -> complex:
-        # Robust lookup: handle cases where port keys might be ints or strings
+        p_key = self._port_key(port, self.port_cutoff_kc)
         try:
-            p_key = port
-            if p_key not in self.port_cutoff_kc:
-                # Try converting to int if it's a digit string like '1', '2'
-                if isinstance(port, str) and port.isdigit():
-                    p_key = int(port)
-                elif isinstance(port, str) and port.lower().startswith('port'):
-                    # Try extracting the number: 'port1' -> 1
-                    try:
-                        p_key = int(port[4:])
-                    except ValueError:
-                        pass
-            
             kc = self.port_cutoff_kc[p_key][mode]
             mode_type = self.port_mode_types[p_key][mode]
         except KeyError:
-            # Fallback: if 'port1' is requested but keys are 'port1', 1, etc.
-            # and our logic above didn't find it, just raise a more helpful error
-            raise KeyError(f"Port '{port}' not found in solver data. Available: {list(self.port_cutoff_kc.keys())}")
+            raise self._no_such_mode(port, mode) from None
 
         # Quasi-TEM ports renormalise S to their power-voltage line impedance
         # (matches CST's reference impedance), not the analytic wave impedance.
@@ -2528,20 +2549,11 @@ class PortEigenmodeSolver:
         return np.diag(impedances)
 
     def get_propagation_constant(self, port: str, mode: int, freq: float) -> complex:
-        # Robust lookup
+        p_key = self._port_key(port, self.port_cutoff_kc)
         try:
-            p_key = port
-            if p_key not in self.port_cutoff_kc:
-                if isinstance(port, str) and port.isdigit():
-                    p_key = int(port)
-                elif isinstance(port, str) and port.lower().startswith('port'):
-                    try:
-                        p_key = int(port[4:])
-                    except ValueError:
-                        pass
             kc = self.port_cutoff_kc[p_key][mode]
         except KeyError:
-            raise KeyError(f"Port '{port}' not found in solver data. Available: {list(self.port_cutoff_kc.keys())}")
+            raise self._no_such_mode(port, mode) from None
 
         # gamma = sqrt(kc^2 - eps_r*k0^2): j*beta above cutoff, alpha below.
         k0 = 2 * np.pi * freq / c0
@@ -2622,24 +2634,6 @@ class PortEigenmodeSolver:
                 info[port]['radius'] = geom.radius
         return info
 
-    def get_port_wave_impedance_matrix_with_info(self, freq: float) -> Tuple[np.ndarray, List[Dict]]:
-        impedances = []
-        mode_info = []
-        for port in sorted(self.port_modes.keys()):
-            for mode in sorted(self.port_modes[port].keys()):
-                Zw = self.get_port_wave_impedance(port, mode, freq)
-                impedances.append(Zw)
-                mode_info.append({
-                    'port': port,
-                    'mode': mode,
-                    'type': self.port_mode_types[port][mode],
-                    'Z': Zw,
-                    'indices': self.port_mode_indices.get(port, {}).get(mode),
-                    'polarization_deg': np.degrees(self.port_mode_polarizations.get(port, {}).get(mode, 0)) % 360,
-                    'degeneracy': self.port_mode_degeneracies.get(port, {}).get(mode, 1)
-                })
-        return np.diag(impedances), mode_info
-
     def get_num_modes(self, port: str) -> int:
         return len(self.port_modes.get(port, {}))
 
@@ -2659,121 +2653,82 @@ class PortEigenmodeSolver:
     def is_mode_degenerate(self, port: str, mode: int) -> bool:
         return self.get_mode_degeneracy(port, mode) > 1
 
+    def short_mode_name(self, port: str, mode: int) -> str:
+        """The mode as it is written in the text: ``TE10``, ``TM01``, ``TEM``, ``qTEM``;
+        only the type for a numeric mode, which has no indices."""
+        kind = str(self.port_mode_types[port][mode])
+        indices = self.port_mode_indices.get(port, {}).get(mode)
+        if indices is None or kind in ('TEM', 'qTEM'):
+            return kind
+        return f"{kind}{indices[0]}{indices[1]}"
+
+    def _mode_list(self, port: str, longest: int = 6) -> str:
+        """The modes of one port in order, a degenerate pair as ``TE11 ×2``."""
+        names, counts = [], []
+        for mode in sorted(self.port_modes[port]):
+            name = self.short_mode_name(port, mode)
+            if names and names[-1] == name:
+                counts[-1] += 1
+            else:
+                names.append(name)
+                counts.append(1)
+        words = [n if c == 1 else f"{n} ×{c}" for n, c in zip(names, counts)]
+        if len(words) > longest:
+            words = words[:longest - 1] + [f"{len(self.port_modes[port])} modes in all"]
+        return ", ".join(words)
+
+    def _mode_summary(self) -> List[str]:
+        """What the line of a port solve says: the modes of each port, ports with the
+        same modes together, and the range of their cutoff frequencies."""
+        same: Dict[str, List[str]] = {}
+        for port in self.port_modes:
+            same.setdefault(self._mode_list(port), []).append(port)
+        parts = [f"{', '.join(ports)}: {modes}" for modes, ports in same.items()]
+        if len(parts) > 3:
+            parts = [pr.plural(len(self.port_modes), "port"),
+                     pr.plural(self.get_total_num_modes(), "mode")]
+        cutoffs = [f / 1e9 for modes in self.port_cutoff_frequencies.values()
+                   for f in modes.values()]
+        if cutoffs and max(cutoffs) > 0:
+            low, high = f"{min(cutoffs):.4g}", f"{max(cutoffs):.4g}"
+            parts.append(f"cutoff {low} GHz" if low == high else f"cutoffs {low} to {high} GHz")
+        return parts
+
+    def _view_message(self) -> pr.Message:
+        """Each port with its shape, and its modes with their cutoff frequencies."""
+        items = []
+        for port in sorted(self.port_modes):
+            geom = self.port_geometries.get(port)
+            modes = []
+            for mode in sorted(self.port_modes[port]):
+                aside = []
+                if self.is_mode_degenerate(port, mode):
+                    angle = np.degrees(self.port_mode_polarizations[port].get(mode, 0.0))
+                    aside.append(f"polarisation {angle:.0f}°")
+                line = self.port_line_impedance.get(port, {}).get(mode)
+                if line is not None:
+                    aside.append(f"line impedance {complex(line).real:.4g} Ohm")
+                modes.append(pr.Item(self.short_mode_name(port, mode),
+                                     self.get_cutoff_frequency(port, mode) / 1e9, "GHz",
+                                     aside=" · ".join(aside)))
+            normal = self.port_normals.get(port)
+            aside = "" if normal is None else (
+                "normal (" + ", ".join(f"{x + 0.0:.3g}" for x in np.round(normal, 6)) + ")")
+            items.append(pr.Item(port, geom.describe() if geom is not None else "shape unknown",
+                                 aside=aside, children=modes))
+        context = (f"{self.mode_source} modes", f"order {self.order}",
+                   f"polarisation {np.degrees(self.polarization_angle):g}°")
+        if not items:
+            return pr.Message(None, "Port modes", context, note="Not solved yet.",
+                              hint="`fds.solve(...)` solves them, or `fds.assemble_matrices"
+                                   "(nportmodes=...)` alone.")
+        return pr.Message(None, "Port modes", context, items,
+                          note="The cutoff frequency of each mode.")
+
     def print_mode_summary(self) -> None:
-        print(f"\n{'=' * 70}")
-        print(f"Port Mode Summary (mode_source={self.mode_source})")
-        print(f"{'=' * 70}")
-        for port in sorted(self.port_modes.keys()):
-            geom = self.port_geometries[port]
-            print(f"\n{port}: {geom.type.value}")
-            if geom.type == PortGeometryType.RECTANGULAR:
-                print(f"  a={geom.a:.6f}, b={geom.b:.6f}")
-            elif geom.type == PortGeometryType.CIRCULAR:
-                print(f"  R={geom.radius:.6f}")
-            print(f"  sigma={self.port_orientation_factors[port]:+.0f}")
-            print(f"  {'Mode':<6}{'Type':<6}{'Indices':<10}{'fc [GHz]':<12}{'kc':<10}")
-            print(f"  {'-' * 44}")
-            for mode in sorted(self.port_modes[port].keys()):
-                kc = self.port_cutoff_kc[port][mode]
-                fc = self._cutoff_hz(port, kc) / 1e9
-                mtype = self.port_mode_types[port][mode]
-                idx = self.port_mode_indices.get(port, {}).get(mode)
-                idx_str = f"({idx[0]},{idx[1]})" if idx else "-"
-                print(f"  {mode:<6}{mtype:<6}{idx_str:<10}{fc:<12.4f}{kc:<10.4f}")
-        print(f"{'=' * 70}")
+        """Print the modes of every port with their cutoff frequencies."""
+        pr.show(self._view_message())
 
     def print_info(self) -> None:
-        print("\n" + "=" * 70)
-        print("Port Eigenmode Solver Information")
-        print("=" * 70)
-
-        print(f"Mode source:          {self.mode_source.upper()}")
-        print(f"Polynomial order:     {self.order}")
-        print(f"Dirichlet BC label:   {self.bc}")
-        pr.echo(f"Polarization angle:   {np.degrees(self.polarization_angle):.1f}°")
-        print(f"Ensure inward power:  {self.ensure_inward_power}")
-        print(f"Global up direction:  {self.global_up}")
-        print(f"Propagation axis:     {self.propagation_axis}")
-        print(f"Geometry tolerance:   {self.geometry_tolerance:.4f}")
-
-        ports = sorted(self.port_modes.keys())
-        n_ports = len(ports)
-
-        if n_ports == 0:
-            print("\nNo ports have been solved yet.")
-            print("=" * 70)
-            return
-
-        total_modes = self.get_total_num_modes()
-
-        print(f"\nNumber of detected/solved ports: {n_ports}")
-        print(f"Total number of modes:           {total_modes}")
-
-        print("\n" + "-" * 70)
-        print("Per-port summary:")
-        print("-" * 70)
-
-        for port in ports:
-            geom = self.port_geometries.get(port, None)
-            if geom is None:
-                print(f"  {port}:  (geometry not detected)")
-                continue
-
-            print(f"  {port}:")
-            print(f"    Geometry:       {geom.type.value}")
-            print(f"    Fit error:      {geom.fit_error:.4f}")
-
-            if geom.type == PortGeometryType.RECTANGULAR:
-                print(f"    Dimensions:     a = {geom.a:.6f}, b = {geom.b:.6f}")
-            elif geom.type == PortGeometryType.CIRCULAR:
-                print(f"    Radius:         R = {geom.radius:.6f}")
-
-            print(f"    Area:           {geom.area:.6e}")
-            pr.echo(f"    Orientation σ:  {self.port_orientation_factors.get(port, 0):+.0f}")
-            print(f"    Normal:         {self.port_normals.get(port, np.array([np.nan]*3))}")
-
-            n_modes_port = self.get_num_modes(port)
-            if n_modes_port > 0:
-                print(f"    Modes found:    {n_modes_port}")
-                print(f"    Lowest fc:      {self.get_cutoff_frequency(port, 0)/1e9:.4f} GHz")
-                if n_modes_port > 1:
-                    print(f"    Highest fc:     {self.get_cutoff_frequency(port, n_modes_port-1)/1e9:.4f} GHz")
-
-                mode_list = []
-                for m in range(min(4, n_modes_port)):
-                    name = self.get_mode_name(port, m)
-                    typ = self.port_mode_types[port].get(m, "?")
-                    kc = self.port_cutoff_kc[port].get(m, np.nan)
-                    fc = self._cutoff_hz(port, kc) / 1e9 if not np.isnan(kc) else np.nan
-                    degen = self.port_mode_degeneracies[port].get(m, 1)
-                    pol = self.port_mode_polarizations[port].get(m, None)
-                    pol_str = f" pol={np.degrees(pol):.0f}°" if pol is not None else ""
-                    degen_str = f" (degen={degen})" if degen > 1 else ""
-                    mode_list.append(f"{name} ({typ}, {fc:.3f} GHz{degen_str}{pol_str})")
-
-                if n_modes_port > 4:
-                    mode_list.append("…")
-                    last_name = self.get_mode_name(port, n_modes_port-1)
-                    last_fc = self.get_cutoff_frequency(port, n_modes_port-1)/1e9
-                    mode_list.append(f"{last_name} ({last_fc:.3f} GHz)")
-
-                print("    Modes (example):")
-                for line in mode_list:
-                    print(f"      {line}")
-
-            else:
-                print("    No modes computed yet for this port")
-
-            print()
-
-        print("-" * 70)
-        print(f"Total modes across all ports: {total_modes}")
-        print(f"Analytic modes used:          {self.mode_source == 'analytic'}")
-        print(f"Precomputed mass matrices:    {len(self.port_mass_matrices)} ports")
-
-        if self.mode_source == 'analytic':
-            print("Note: Phases are deterministic from analytic formulas (no mesh-dependent sign flip)")
-        else:
-            print("Note: Numeric modes have phase normalized w.r.t. tangent1 projection")
-
-        print("=" * 70)
+        """Print the modes of every port with their cutoff frequencies."""
+        pr.show(self._view_message())
